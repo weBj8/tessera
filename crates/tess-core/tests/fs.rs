@@ -10563,3 +10563,42 @@ fn concurrent_tok_grant_and_probe_unlink_units() {
     let empty = fs_ref.dir_unlink_units(2, f1, 16, |_| true);
     assert!(empty.is_empty());
 }
+
+#[test]
+fn checkpoint_begin_runs_unlocked_and_clears_replay_window() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+
+    // Dirty metadata via create, then commit via sync_begin/sync_end.
+    create(&mut fs, &mut d, ROOT, "cp_test", mode::S_IFREG | 0o644).unwrap();
+    let mut commit = fs.sync_begin(true).unwrap().expect("dirty metadata");
+    while let Some(io) = commit.pop_io() {
+        assert!(d.exec(io).is_none());
+    }
+    fs.sync_end(&commit, true);
+
+    // Checkpoint via checkpoint_begin/sync_end succeeds and clears replay window.
+    let mut cp = fs
+        .checkpoint_begin()
+        .unwrap()
+        .expect("checkpoint io expected");
+    // While checkpoint is in flight, a second checkpoint_begin returns NeedCommit.
+    assert_eq!(fs.checkpoint_begin().err(), Some(FsError::NeedCommit));
+    let mut n_ios = 0usize;
+    while let Some(io) = cp.pop_io() {
+        assert!(d.exec(io).is_none());
+        n_ios += 1;
+    }
+    assert!(n_ios > 0);
+    fs.sync_end(&cp, true);
+
+    // Already checkpointed: second checkpoint_begin returns None.
+    assert!(fs.checkpoint_begin().unwrap().is_none());
+
+    // Remount and fsck are clean.
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs2 = d.mount(id, 0);
+    let rep = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}

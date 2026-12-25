@@ -1667,6 +1667,7 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
 pub struct tess_commit {
     c: tess_core::fs::CommitIo,
     held: Vec<u8>,
+    held_batch: Vec<Vec<u8>>,
 }
 
 /// Commit every dirty metadata unit, the I/O to be run by the caller
@@ -1693,6 +1694,7 @@ pub unsafe extern "C" fn tess_fs_sync_begin(
             *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
                 c,
                 held: Vec::new(),
+                held_batch: Vec::new(),
             }));
         }
     })
@@ -1718,6 +1720,34 @@ pub unsafe extern "C" fn tess_fs_sync_begin_revoke(
             *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
                 c,
                 held: Vec::new(),
+                held_batch: Vec::new(),
+            }));
+        }
+    })
+}
+
+/// Build a journal checkpoint whose disk I/O runs without the mount lock,
+/// finished by [`tess_fs_sync_end`] (§9.5). `*out` is NULL when already
+/// checkpointed.
+///
+/// # Safety
+/// `f` must be live; `out` writable. Called with the mount lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_checkpoint_begin(
+    f: *mut tess_fs,
+    out: *mut *mut tess_commit,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(out)) = (unsafe { fs(f) }, unsafe { out.as_mut() }) else {
+        return TESS_EINVAL;
+    };
+    *out = core::ptr::null_mut();
+    result(f.fs().and_then(Fs::checkpoint_begin), |c| {
+        if let Some(c) = c {
+            *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
+                c,
+                held: Vec::new(),
+                held_batch: Vec::new(),
             }));
         }
     })
@@ -1741,6 +1771,43 @@ pub unsafe extern "C" fn tess_commit_pop_io(c: *mut tess_commit, out: *mut tess_
     };
     *out = to_io(r, &mut c.held);
     true
+}
+
+/// Pop up to `max` consecutive write I/Os (each already coalesced up to
+/// `MERGE_MAX`) before any flush barrier so the embedder can submit them in
+/// parallel (`tess_rw_many`, §8.1). Buffers stay valid until the next call or
+/// [`tess_fs_sync_end`]. Returns 0 when the next queued item is not a write.
+///
+/// # Safety
+/// `c` must come from [`tess_fs_sync_begin`] or [`tess_fs_checkpoint_begin`]
+/// and not be ended; `out` writable for `max` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_commit_pop_writes(
+    c: *mut tess_commit,
+    out: *mut tess_io,
+    max: u32,
+) -> u32 {
+    // SAFETY: caller contract.
+    let Some(c) = (unsafe { c.as_mut() }) else {
+        return 0;
+    };
+    if out.is_null() || max == 0 {
+        return 0;
+    }
+    c.held_batch.clear();
+    let mut n = 0usize;
+    while n < max as usize && c.c.peek_is_write() {
+        let Some(r) = c.c.pop_io() else {
+            break;
+        };
+        let mut buf = Vec::new();
+        let io = to_io(r, &mut buf);
+        c.held_batch.push(buf);
+        // SAFETY: `n < max` and `out` is writable for `max` entries.
+        unsafe { *out.add(n) = io };
+        n += 1;
+    }
+    n as u32
 }
 
 /// End commit `c`: its I/O is durable (`ok`), or failed (the file system
@@ -5789,6 +5856,7 @@ pub unsafe extern "C" fn tess_fs_tok_granted_extra(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_prefetch(
     f: *const tess_fs,
+    target_unit: u64,
     key_type: *mut u32,
     key_ino: *mut u64,
     mode_out: *mut u32,
@@ -5807,11 +5875,12 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
     } else {
         n as usize
     };
-    for k in x.next_inode_keys(inodes, files) {
+    let near = (target_unit != 0).then_some(target_unit);
+    for k in x.next_inode_keys_near(inodes, files, near) {
         if c == n as usize {
             break;
         }
-        if x.locks_covers(&k, tess_proto::types::Mode::Ro) {
+        if x.locks_covers(&k, tess_proto::types::Mode::Xw) {
             continue;
         }
         let Some((t, i)) = crate::key_c(&k) else {
@@ -5976,7 +6045,9 @@ pub unsafe extern "C" fn tess_fs_dir_small_siblings(
 /// shipped creates likely return `ino + 1`, `ino + 2`, ... Their open,
 /// object and range keys in XW (at most `n`), skipping those held here;
 /// extras are granted only where free, so a wrong guess costs nothing.
-/// Returns how many.
+/// Prefetch candidate `Open`/`InodeObj`/`Range` keys for sequential newly
+/// created inodes starting at `ino`; caller filters already-held keys per
+/// token bucket without acquiring the global token write lock (§9.5).
 ///
 /// # Safety
 /// `f` live; the three arrays writable for `n` elements.
@@ -5990,9 +6061,9 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch_shipped(
     n: u32,
 ) -> u32 {
     // SAFETY: caller contract.
-    let Some(tok) = (unsafe { tok_ref_raw(f) }) else {
+    if unsafe { fs_ref(f) }.is_none() {
         return 0;
-    };
+    }
     let mut c = 0usize;
     'inodes: for i in ino..ino.saturating_add(u64::from(n)) {
         for k in [
@@ -6002,9 +6073,6 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch_shipped(
         ] {
             if c == n as usize {
                 break 'inodes;
-            }
-            if tok.mode(&k) != tess_proto::types::Mode::Nl {
-                continue;
             }
             let Some((t, x)) = crate::key_c(&k) else {
                 continue;
@@ -6398,15 +6466,21 @@ pub unsafe extern "C" fn tess_fs_give_back(f: *mut tess_fs, ino: u64) {
 /// Give back the tokens of inode record units this node freed every
 /// record of, those that need no commit first (`Fs::shed_ready`, §9.8).
 /// Needs both the mount's and the node's lock. Returns how many went;
-/// `wait` gets how many more go after a commit and checkpoint.
+/// `wait` gets how many more go after a commit and checkpoint. Writes up to
+/// `max_rec` relinquished `InodeRec` units into `rec_units` and sets `*n_rec`
+/// to the total count of `InodeRec` units shed (or `u32::MAX` if any non-`InodeRec`
+/// key was shed so C falls back to global generation bumps).
 ///
 /// # Safety
-/// `f` and `n` must be live; `wait` writable.
+/// `f` and `n` must be live; output pointers writable for their stated capacities.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_shed(
     f: *mut tess_fs,
     n: *mut tess_node,
     wait: *mut u32,
+    rec_units: *mut u64,
+    max_rec: u32,
+    n_rec: *mut u32,
 ) -> u32 {
     // SAFETY: caller contract.
     let (Some(f), Some(n)) = (unsafe { fs_mut(f) }, unsafe { node(n) }) else {
@@ -6424,6 +6498,22 @@ pub unsafe extern "C" fn tess_fs_tok_shed(
         .into_iter()
         .filter_map(|k| tok.shed(&k, false).map(|seq| (k, seq)))
         .collect();
+    let mut rec_cnt = 0u32;
+    let mut other = false;
+    for (k, _) in &keys {
+        match *k {
+            TokenKey::InodeRec { unit } => {
+                if !rec_units.is_null() && rec_cnt < max_rec {
+                    // SAFETY: caller guarantees `rec_units` holds `max_rec` u64s.
+                    unsafe { *rec_units.add(rec_cnt as usize) = unit };
+                }
+                rec_cnt = rec_cnt.saturating_add(1);
+            }
+            _ => other = true,
+        }
+    }
+    // SAFETY: caller contract.
+    unsafe { put(n_rec, if other { u32::MAX } else { rec_cnt }) };
     let went = u32::try_from(keys.len()).unwrap_or(u32::MAX);
     if !keys.is_empty() {
         n.svc.tok_relinquish(0, f.prep.fs_id, keys);
@@ -6520,6 +6610,9 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     idle: u8,
     next: *mut u32,
     pause_ms: *mut u32,
+    rec_units: *mut u64,
+    max_rec: u32,
+    n_rec: *mut u32,
     obj_inos: *mut u64,
     max_obj: u32,
     n_obj: *mut u32,
@@ -6546,6 +6639,7 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     let picks = tok.pick_reclaim(wanted, scan, idle, inos_per_unit);
     let mut keys = Vec::new();
     let mut waiting = 0u32;
+    let mut rec_cnt = 0u32;
     let mut obj_cnt = 0u32;
     let mut xattr_cnt = 0u32;
 
@@ -6566,20 +6660,29 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
             let Some(seq) = tok.shed_any(&k, idle, false) else {
                 continue;
             };
-            if !from_evicted {
-                match k {
-                    TokenKey::InodeObj { ino } if !obj_inos.is_null() && obj_cnt < max_obj => {
+            match k {
+                TokenKey::InodeRec { unit } => {
+                    if !rec_units.is_null() && rec_cnt < max_rec {
+                        // SAFETY: caller guarantees `rec_units` holds `max_rec` u64s.
+                        unsafe { *rec_units.add(rec_cnt as usize) = unit };
+                    }
+                    rec_cnt = rec_cnt.saturating_add(1);
+                }
+                TokenKey::InodeObj { ino } => {
+                    if !obj_inos.is_null() && obj_cnt < max_obj {
                         // SAFETY: caller guarantees `obj_inos` holds `max_obj` u64s.
                         unsafe { *obj_inos.add(obj_cnt as usize) = ino };
-                        obj_cnt += 1;
                     }
-                    TokenKey::Xattr { ino } if !xattr_inos.is_null() && xattr_cnt < max_xattr => {
-                        // SAFETY: caller guarantees `xattr_inos` holds `max_xattr` u64s.
-                        unsafe { *xattr_inos.add(xattr_cnt as usize) = ino };
-                        xattr_cnt += 1;
-                    }
-                    _ => {}
+                    obj_cnt = obj_cnt.saturating_add(1);
                 }
+                TokenKey::Xattr { ino }
+                    if !from_evicted && !xattr_inos.is_null() && xattr_cnt < max_xattr =>
+                {
+                    // SAFETY: caller guarantees `xattr_inos` holds `max_xattr` u64s.
+                    unsafe { *xattr_inos.add(xattr_cnt as usize) = ino };
+                    xattr_cnt += 1;
+                }
+                _ => {}
             }
             keys.push((k, seq));
         } else if from_evicted && let Some(seq) = tok.shed_any(&k, idle, true) {
@@ -6605,6 +6708,7 @@ pub unsafe extern "C" fn tess_fs_tok_reclaim(
     unsafe {
         put(next, step);
         put(pause_ms, pause);
+        put(n_rec, rec_cnt);
         put(n_obj, obj_cnt);
         put(n_xattr, xattr_cnt);
     }

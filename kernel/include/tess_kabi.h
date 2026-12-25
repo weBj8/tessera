@@ -2169,6 +2169,16 @@ int32_t tess_fs_sync_begin(struct tess_fs *f,
 int32_t tess_fs_sync_begin_revoke(struct tess_fs *f, struct tess_commit **out);
 
 /**
+ * Build a journal checkpoint whose disk I/O runs without the mount lock,
+ * finished by [`tess_fs_sync_end`] (§9.5). `*out` is NULL when already
+ * checkpointed.
+ *
+ * # Safety
+ * `f` must be live; `out` writable. Called with the mount lock held.
+ */
+int32_t tess_fs_checkpoint_begin(struct tess_fs *f, struct tess_commit **out);
+
+/**
  * The next I/O of commit `c`, in order (journal pages, a flush, the
  * units home, a flush); false when there is none. A write's data stays
  * valid until the next call.
@@ -2178,6 +2188,18 @@ int32_t tess_fs_sync_begin_revoke(struct tess_fs *f, struct tess_commit **out);
  * writable. Needs no mount lock (`c` is the caller's alone).
  */
 bool tess_commit_pop_io(struct tess_commit *c, struct tess_io *out);
+
+/**
+ * Pop up to `max` consecutive write I/Os (each already coalesced up to
+ * `MERGE_MAX`) before any flush barrier so the embedder can submit them in
+ * parallel (`tess_rw_many`, §8.1). Buffers stay valid until the next call or
+ * [`tess_fs_sync_end`]. Returns 0 when the next queued item is not a write.
+ *
+ * # Safety
+ * `c` must come from [`tess_fs_sync_begin`] or [`tess_fs_checkpoint_begin`]
+ * and not be ended; `out` writable for `max` entries.
+ */
+uint32_t tess_commit_pop_writes(struct tess_commit *c, struct tess_io *out, uint32_t max);
 
 /**
  * End commit `c`: its I/O is durable (`ok`), or failed (the file system
@@ -3848,6 +3870,7 @@ void tess_fs_tok_granted_extra(struct tess_fs *f,
  * `f` live; the three arrays writable for `n` elements.
  */
 uint32_t tess_fs_tok_prefetch(const struct tess_fs *f,
+                              uint64_t target_unit,
                               uint32_t *key_type,
                               uint64_t *key_ino,
                               uint32_t *mode_out,
@@ -3917,7 +3940,9 @@ uint32_t tess_fs_dir_small_siblings(const struct tess_fs *f,
  * shipped creates likely return `ino + 1`, `ino + 2`, ... Their open,
  * object and range keys in XW (at most `n`), skipping those held here;
  * extras are granted only where free, so a wrong guess costs nothing.
- * Returns how many.
+ * Prefetch candidate `Open`/`InodeObj`/`Range` keys for sequential newly
+ * created inodes starting at `ino`; caller filters already-held keys per
+ * token bucket without acquiring the global token write lock (§9.5).
  *
  * # Safety
  * `f` live; the three arrays writable for `n` elements.
@@ -4111,12 +4136,20 @@ void tess_fs_give_back(struct tess_fs *f, uint64_t ino);
  * Give back the tokens of inode record units this node freed every
  * record of, those that need no commit first (`Fs::shed_ready`, §9.8).
  * Needs both the mount's and the node's lock. Returns how many went;
- * `wait` gets how many more go after a commit and checkpoint.
+ * `wait` gets how many more go after a commit and checkpoint. Writes up to
+ * `max_rec` relinquished `InodeRec` units into `rec_units` and sets `*n_rec`
+ * to the total count of `InodeRec` units shed (or `u32::MAX` if any non-`InodeRec`
+ * key was shed so C falls back to global generation bumps).
  *
  * # Safety
- * `f` and `n` must be live; `wait` writable.
+ * `f` and `n` must be live; output pointers writable for their stated capacities.
  */
-uint32_t tess_fs_tok_shed(struct tess_fs *f, struct tess_node *n, uint32_t *wait);
+uint32_t tess_fs_tok_shed(struct tess_fs *f,
+                          struct tess_node *n,
+                          uint32_t *wait,
+                          uint64_t *rec_units,
+                          uint32_t max_rec,
+                          uint32_t *n_rec);
 
 /**
  * Number of cached tokens currently held on this mount.
@@ -4174,6 +4207,9 @@ uint32_t tess_fs_tok_reclaim(struct tess_fs *f,
                              uint8_t idle,
                              uint32_t *next,
                              uint32_t *pause_ms,
+                             uint64_t *rec_units,
+                             uint32_t max_rec,
+                             uint32_t *n_rec,
                              uint64_t *obj_inos,
                              uint32_t max_obj,
                              uint32_t *n_obj,

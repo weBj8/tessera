@@ -442,7 +442,7 @@ unsigned int tess_max_tokens(void)
 		u64 ram_bytes = (u64)totalram_pages() * PAGE_SIZE;
 
 		/* ~32 KiB RAM per cached token key -> 131,072 keys on 4 GiB. */
-		return (unsigned int)clamp_t(u64, ram_bytes >> 15, 16384ULL, 524288ULL);
+		return (unsigned int)clamp_t(u64, ram_bytes >> 15, 16384ULL, 2097152ULL);
 	}
 	return clamp_t(unsigned int, cap, 1024U, 4194304U);
 }
@@ -476,7 +476,7 @@ static const struct kernel_param_ops max_tokens_ops = {
 	.get = param_get_uint,
 };
 module_param_cb(max_tokens, &max_tokens_ops, &max_tokens, S_IRUGO | S_IWUSR);
-MODULE_PARM_DESC(max_tokens, "cached token cap per mount (0: auto from RAM, 16384..524288)");
+MODULE_PARM_DESC(max_tokens, "cached token cap per mount (0: auto from RAM, 16384..2097152)");
 
 static struct shrinker *tess_tok_shrinker;
 

@@ -3204,19 +3204,26 @@ static void tess_dir_pf_work_fn(struct work_struct *wk)
 		container_of(wk, struct tess_dir_pf_work, work);
 	struct tess_sb *s = w->s;
 	struct tess_attr a;
+	struct tess_op *op;
+	unsigned int nofs;
 	u32 i;
 
-	if (READ_ONCE(s->mounted) && !READ_ONCE(s->withdrawn) &&
-	    !READ_ONCE(s->expelled) && !tess_meta_begin(s, TESS_MODE_RO)) {
+	op = tess_op_new(w->n ? w->inos[0] : 0);
+	if (op && READ_ONCE(s->mounted) && !READ_ONCE(s->withdrawn) &&
+	    !READ_ONCE(s->expelled) &&
+	    !tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs)) {
 		for (i = 0; i < w->n; i++) {
 			if (!READ_ONCE(s->mounted) || READ_ONCE(s->withdrawn) ||
 			    READ_ONCE(s->expelled))
 				break;
-			TESS_RUN_RD(s, tess_fs_getattr(s->fs, w->inos[i], &a));
+			TESS_RUN_C(s, op, nofs,
+				   tess_fs_getattr_c(s->fs, op, w->inos[i], &a),
+				   tess_fs_getattr(s->fs, w->inos[i], &a));
 		}
-		tess_meta_end(s);
+		tess_meta_end_concurrent(s, nofs);
 		atomic64_inc(&s->cnt.prefetch_ios);
 	}
+	tess_op_free(op);
 	atomic_dec(&s->ra_dir_active);
 	kfree(w);
 }
@@ -3389,10 +3396,10 @@ static void tess_sf_ra_work_fn(struct work_struct *wk)
 		unsigned long rec_base = 0, rgen = 0;
 		u64 unit = 0;
 		u8 usable = 0;
+		unsigned int nofs;
 
-		if (tess_meta_begin(s, TESS_MODE_RO))
-			break;
-		err = TESS_RUN_RD(s, tess_fs_getattr(s->fs, w->inos[i], &a));
+		nofs = tess_rd_lock(s);
+		err = tess_fs_getattr_ro(s->fs, w->inos[i], &a);
 		if (!err) {
 			usable = tess_tok_stat_usable_fast(s, a.ino, &unit);
 			if (usable & 1)
@@ -3400,7 +3407,33 @@ static void tess_sf_ra_work_fn(struct work_struct *wk)
 			if (usable & 2)
 				rgen = tess_range_gen(s, a.ino);
 		}
-		tess_meta_end(s);
+		tess_rd_unlock(s, nofs);
+		if (err == TESS_RO_MISS) {
+			struct tess_op *op = tess_op_new(w->inos[i]);
+
+			if (!op)
+				break;
+			if (tess_meta_begin_concurrent(s, TESS_MODE_RO,
+						       &nofs)) {
+				tess_op_free(op);
+				break;
+			}
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_getattr_c(s->fs, op,
+							   w->inos[i], &a),
+					 tess_fs_getattr(s->fs, w->inos[i],
+							 &a));
+			if (!err) {
+				usable = tess_tok_stat_usable_fast(s, a.ino,
+								   &unit);
+				if (usable & 1)
+					rec_base = tess_rec_base_gen(s, unit);
+				if (usable & 2)
+					rgen = tess_range_gen(s, a.ino);
+			}
+			tess_meta_end_concurrent(s, nofs);
+			tess_op_free(op);
+		}
 		if (err || !S_ISREG(a.mode) || !a.size ||
 		    a.size > TESS_SMALL_RA_MAX)
 			continue;

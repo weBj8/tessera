@@ -1117,10 +1117,10 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 					s->fs, ino, x->type, x->ino, x->mode,
 					TESS_TOK_PREFETCH) :
 				tess_fs_tok_prefetch(
-					s->fs, x->type, x->ino, x->mode,
+					s->fs, ino, x->type, x->ino, x->mode,
 					TESS_TOK_PREFETCH,
 					!tess_dir_serving());
-			tok_filter_extras(s, x, TESS_MODE_RO);
+			tok_filter_extras(s, x, mode);
 		}
 	}
 	tok_inflight_begin(s);
@@ -1162,10 +1162,10 @@ static int tok_fetch_rd(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 					s->fs, ino, x->type, x->ino, x->mode,
 					TESS_TOK_PREFETCH) :
 				tess_fs_tok_prefetch(
-					s->fs, x->type, x->ino, x->mode,
+					s->fs, ino, x->type, x->ino, x->mode,
 					TESS_TOK_PREFETCH,
 					!tess_dir_serving());
-			tok_filter_extras(s, x, TESS_MODE_RO);
+			tok_filter_extras(s, x, mode);
 		}
 	}
 	tok_inflight_begin(s);
@@ -1203,10 +1203,9 @@ int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
 		return tess_tok_acquire_once(0, s->fs_id, TESS_KEY_OPEN, ino,
 					     mode, NULL, got, seq, NULL);
 	nofs = tess_rd_lock(s);
-	tess_tok_all_lock(s);
 	x->n = tess_fs_tok_prefetch_shipped(s->fs, ino, x->type, x->ino,
 					    x->mode, TESS_TOK_PREFETCH);
-	tess_tok_all_unlock(s);
+	tok_filter_extras(s, x, TESS_MODE_RO);
 	tok_inflight_begin(s);
 	tess_rd_unlock(s, nofs);
 	err = tess_tok_acquire_with_once(0, s->fs_id, TESS_KEY_OPEN, ino, mode,

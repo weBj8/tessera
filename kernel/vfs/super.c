@@ -200,6 +200,45 @@ int tess_commit_revoke_unlocked(struct tess_sb *s)
 	return commit_unlocked_flushed(s, false, true, NULL);
 }
 
+/*
+ * Write a journal checkpoint whose disk writes and flushes run without
+ * holding s->meta_rwsem (§9.5). Called with tess_lock(s) held, returns
+ * with tess_lock(s) held.
+ */
+int tess_checkpoint_unlocked(struct tess_sb *s)
+{
+	struct tess_commit *c = NULL;
+	int err, ioerr;
+
+	while (READ_ONCE(s->committing) && s->commit_starter != current) {
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		tess_unlock(s);
+		wait_event(s->jnl_wq,
+			   !READ_ONCE(s->committing) || READ_ONCE(s->expelled));
+		tess_lock(s);
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+	}
+	err = TESS_RUN(s, tess_fs_checkpoint_begin(s->fs, &c));
+	if (!c)
+		return err;
+	WRITE_ONCE(s->committing, true);
+	tess_unlock(s);
+	ioerr = tess_commit_run(s, c);
+	tess_lock(s);
+	tess_fs_sync_end(s->fs, c, !ioerr);
+	if (ioerr) {
+		tess_fs_io_error(s->fs);
+		tess_check_errors(s);
+		err = ioerr;
+	}
+	WRITE_ONCE(s->committing, false);
+	wake_up_all(&s->commit_wq);
+	wake_up_all(&s->jnl_wq);
+	return err;
+}
+
 void tess_commit_work(struct work_struct *w)
 {
 	struct tess_sb *s = container_of(w, struct tess_sb, commit_work);
@@ -550,7 +589,7 @@ static void tess_put_super(struct super_block *sb)
 	tess_reap_flush(s);
 	cancel_delayed_work_sync(&s->reap_work);
 	/* The tokens go back with the rest (tess_sb_free). */
-	cancel_work_sync(&s->shed_work);
+	cancel_delayed_work_sync(&s->shed_work);
 	cancel_work_sync(&s->reclaim_work);
 	if (READ_ONCE(s->withdrawn)) {
 		/* Another node replays (or replayed) its journal. */
@@ -900,7 +939,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_LIST_HEAD(&s->reaps);
 	init_waitqueue_head(&s->reap_wq);
 	INIT_DELAYED_WORK(&s->reap_work, tess_reap_work);
-	INIT_WORK(&s->shed_work, tess_shed_work);
+	INIT_DELAYED_WORK(&s->shed_work, tess_shed_work);
 	atomic_set(&s->tok_cached, 0);
 	atomic_set(&s->reclaim_want, 0);
 	spin_lock_init(&s->evict_lock);
@@ -1225,7 +1264,7 @@ static void tess_kill_sb(struct super_block *sb)
 		cancel_work_sync(&s->ioend_work);
 		cancel_delayed_work_sync(&s->alloc_work);
 		cancel_delayed_work_sync(&s->withdraw_work);
-		cancel_work_sync(&s->shed_work);
+		cancel_delayed_work_sync(&s->shed_work);
 		cancel_work_sync(&s->reclaim_work);
 		/* As in tess_put_super. */
 		if (READ_ONCE(s->withdrawn) ||

@@ -2353,7 +2353,7 @@ void tess_reap_work(struct work_struct *work)
 	if (more && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))
 		mod_delayed_work(tm.job_wq, &s->reap_work, 0);
 	else if (READ_ONCE(s->mounted))
-		queue_work(tm.job_wq, &s->shed_work);
+		mod_delayed_work(tm.job_wq, &s->shed_work, 2 * HZ);
 }
 
 /*
@@ -2493,21 +2493,32 @@ int tess_reap_commit(struct tess_sb *s)
 
 /* Shed what can go now; mount locked, returned unlocked (the actions
  * the relinquish leaves run without it). */
+#define TESS_SHED_REC_MAX 256
+
 static u32 shed_now(struct tess_sb *s, u32 *wait)
 {
-	u32 went;
+	u64 *rec_units = kmalloc_array(TESS_SHED_REC_MAX, sizeof(*rec_units),
+				       GFP_NOFS);
+	u32 n_rec = 0, went, i;
 
 	tess_ctl_lock();
 	tess_tok_all_lock(s);
-	went = tess_fs_tok_shed(s->fs, tm.node, wait);
+	went = tess_fs_tok_shed(s->fs, tm.node, wait, rec_units,
+				rec_units ? TESS_SHED_REC_MAX : 0, &n_rec);
 	tess_tok_all_unlock(s);
 	tess_unlock(s);
 	if (went) {
-		atomic_long_inc(&s->rec_all);
-		atomic_long_inc(&s->obj_all);
+		if (rec_units && n_rec <= TESS_SHED_REC_MAX) {
+			for (i = 0; i < n_rec; i++)
+				tess_rec_gone_unit(s, rec_units[i]);
+		} else {
+			atomic_long_inc(&s->rec_all);
+			atomic_long_inc(&s->obj_all);
+		}
 	}
 	tess_run_actions();
 	tess_ctl_unlock();
+	kfree(rec_units);
 	return went;
 }
 
@@ -2538,7 +2549,7 @@ void tess_shed(struct tess_sb *s)
 	tess_lock(s);
 	err = tess_commit_unlocked(s, true);
 	if (!err)
-		err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+		err = tess_checkpoint_unlocked(s);
 	if (err) {
 		tess_unlock(s);
 		return;
@@ -2548,7 +2559,8 @@ void tess_shed(struct tess_sb *s)
 
 void tess_shed_work(struct work_struct *work)
 {
-	tess_shed(container_of(work, struct tess_sb, shed_work));
+	tess_shed(container_of(to_delayed_work(work), struct tess_sb,
+			       shed_work));
 }
 
 void tess_tok_maybe_reclaim(struct tess_sb *s, int delta)
@@ -2597,17 +2609,19 @@ static void drain_evict_ring(struct tess_sb *s)
  * then (TESS_RECLAIM_*). Mount locked on entry, not on return. */
 static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *next)
 {
-	u64 *obj_inos = NULL, *xattr_inos = NULL;
-	u32 n_obj = 0, n_xattr = 0, pause = 0, went, i;
+	u64 *rec_units = NULL, *obj_inos = NULL, *xattr_inos = NULL;
+	u32 n_rec = 0, n_obj = 0, n_xattr = 0, pause = 0, went, i;
 	u32 cap = min_t(u32, max_drop, TESS_RECLAIM_BATCH);
 	u8 idle = !atomic_read(&s->tok_inflight);
 
+	rec_units = kmalloc_array(cap, sizeof(*rec_units), GFP_NOFS);
 	obj_inos = kmalloc_array(cap, sizeof(*obj_inos), GFP_NOFS);
 	xattr_inos = kmalloc_array(cap, sizeof(*xattr_inos), GFP_NOFS);
 	tess_ctl_lock();
 	tess_tok_all_lock(s);
 	went = tess_fs_tok_reclaim(s->fs, tm.node, cap, tess_now_ms(), idle,
 				   next, &pause,
+				   rec_units, rec_units ? cap : 0, &n_rec,
 				   obj_inos, obj_inos ? cap : 0, &n_obj,
 				   xattr_inos, xattr_inos ? cap : 0, &n_xattr);
 	WRITE_ONCE(s->reclaim_after, jiffies + msecs_to_jiffies(pause));
@@ -2615,17 +2629,32 @@ static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *next)
 	tess_tok_all_unlock(s);
 	tess_unlock(s);
 	if (went) {
-		atomic_long_inc(&s->rec_all);
-		atomic_long_inc(&s->obj_all);
+		if (rec_units && n_rec <= cap) {
+			for (i = 0; i < n_rec; i++)
+				tess_rec_gone_unit(s, rec_units[i]);
+		} else if (n_rec > 0) {
+			atomic_long_inc(&s->rec_all);
+		}
+		if (obj_inos && n_obj <= cap) {
+			for (i = 0; i < n_obj; i++)
+				tess_obj_gone_ino(s, obj_inos[i]);
+		} else if (n_obj > 0) {
+			atomic_long_inc(&s->obj_all);
+		}
 	}
 	tess_run_actions();
 	tess_ctl_unlock();
-	for (i = 0; i < n_obj; i++) {
-		tess_dircache_invalidate_ino(s, obj_inos[i]);
-		tess_forget_acls(s, TESS_KEY_INOOBJ, obj_inos[i]);
+	if (obj_inos) {
+		u32 lim = min_t(u32, n_obj, cap);
+
+		for (i = 0; i < lim; i++) {
+			tess_dircache_invalidate_ino(s, obj_inos[i]);
+			tess_forget_acls(s, TESS_KEY_INOOBJ, obj_inos[i]);
+		}
 	}
 	for (i = 0; i < n_xattr; i++)
 		tess_forget_acls(s, TESS_KEY_INOOBJ, xattr_inos[i]);
+	kfree(rec_units);
 	kfree(obj_inos);
 	kfree(xattr_inos);
 	return went;
@@ -2693,7 +2722,7 @@ void tess_tok_reclaim_work(struct work_struct *work)
 		tess_lock(s);
 		err = tess_commit_unlocked(s, true);
 		if (!err)
-			err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
+			err = tess_checkpoint_unlocked(s);
 		tess_unlock(s);
 		if (err)
 			return;

@@ -2406,9 +2406,41 @@ impl<L: LockBackend> Ctx<'_, L> {
         ))
     }
 
-    pub fn next_inodes(&mut self, n: usize, for_slot: Option<u16>) -> Vec<u64> {
+    /// Next `n` free inodes for token prefetch, preferring `target_unit`'s own
+    /// allocation region starting at `target_unit` so multi-region create
+    /// spreading (§11.10) still batches `InodeRec`/`Open`/`InodeObj`/`Range` keys.
+    pub fn next_inodes_near(
+        &mut self,
+        n: usize,
+        for_slot: Option<u16>,
+        target_unit: Option<u64>,
+    ) -> Vec<u64> {
         let mut out = Vec::new();
         let per_unit = self.ino_per_unit();
+        if let Some(unit) = target_unit {
+            let start_ino = unit.saturating_mul(per_unit);
+            if let Ok(r) = self.geo.ino_region(start_ino)
+                && let Ok((a, exp)) = self.ino_map(r)
+                && let Ok(loc) = self.loc(a.addr[0])
+                && self.cache.contains(loc)
+                && let Ok(pl) = self.block(&a, &exp)
+                && let Ok(map) = InoMapRef::open(pl)
+            {
+                let mut from = start_ino.saturating_add(per_unit);
+                while out.len() < n {
+                    match free_unit(&map, from, per_unit) {
+                        Some(u) => {
+                            out.extend((u..u + per_unit).take(n - out.len()));
+                            from = u + per_unit;
+                        }
+                        None => break,
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let regions = if pos == self.alloc.node_pos {
             self.alloc.ino_regions().to_vec()
@@ -2460,7 +2492,7 @@ impl<L: LockBackend> Ctx<'_, L> {
         (base, hint)
     }
 
-    fn claim_ino(
+    pub(super) fn claim_ino(
         &mut self,
         r: u32,
         a: &BlockPtr,
@@ -2583,12 +2615,12 @@ impl<L: LockBackend> Ctx<'_, L> {
         Ok(None)
     }
 
-    pub fn alloc_ino(&mut self, for_slot: Option<u16>) -> Result<u64, FsError> {
-        if self.pool0_meta_low()
-            && let Some(ino) = self.alloc_ino_in_mapped(for_slot)?
-        {
-            return Ok(ino);
-        }
+    /// Find a free inode in the node's preferred regions without mutating the
+    /// transaction or allocation state, returning `(region, block_ptr, expect, ino, hint)`.
+    pub(super) fn find_free_ino(
+        &mut self,
+        for_slot: Option<u16>,
+    ) -> Result<(u32, BlockPtr, tess_format::block::Expect, u64, u64), FsError> {
         let per_unit = self.ino_per_unit();
         let pos = for_slot.map_or(self.alloc.node_pos, u32::from);
         let peer_regions = (pos != self.alloc.node_pos)
@@ -2646,11 +2678,22 @@ impl<L: LockBackend> Ctx<'_, L> {
                     map.find_free(hint)
                         .or_else(|| map.find_free(base).filter(|i| *i < hint))
                 };
-                let Some(ino) = found else { continue };
-                return self.claim_ino(r, &a, &exp, ino, hint);
+                if let Some(ino) = found {
+                    return Ok((r, a, exp, ino, hint));
+                }
             }
         }
         Err(FsError::NoSpace)
+    }
+
+    pub fn alloc_ino(&mut self, for_slot: Option<u16>) -> Result<u64, FsError> {
+        if self.pool0_meta_low()
+            && let Some(ino) = self.alloc_ino_in_mapped(for_slot)?
+        {
+            return Ok(ino);
+        }
+        let (r, a, exp, ino, hint) = self.find_free_ino(for_slot)?;
+        self.claim_ino(r, &a, &exp, ino, hint)
     }
 
     pub fn free_ino(&mut self, ino: u64) -> Result<(), FsError> {

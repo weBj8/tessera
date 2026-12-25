@@ -494,7 +494,8 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             && ptr.flags & ptr_flags::STALE_MASK == 0
             && self.copies_on_down(ptr) == 0;
         if can_in_place {
-            let sp = self.savepoint();
+            let multi = ptr.replicas().count() > 1;
+            let sp = multi.then(|| self.savepoint());
             let mut all_ok = true;
             for (_, a) in ptr.replicas() {
                 if !self.try_grow_sub_in_place(*a, old_nsub, want_nsub)? {
@@ -516,7 +517,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 self.set_ptr(ino, d.generation, at, &np)?;
                 return Ok((np, delta));
             }
-            self.rollback(sp);
+            if let Some(sp) = sp {
+                self.rollback(sp);
+            }
         }
         let (q, n) = self.alloc_file_data_sub(ino, &d, logical, want_nsub)?;
         if q.replicas().count() < usize::from(n) {

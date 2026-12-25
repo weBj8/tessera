@@ -2217,17 +2217,58 @@ int tess_data_drain(struct tess_sb *s)
 
 /*
  * A commit's I/O in order (journal pages, a flush, the units home, a
- * flush), without the mount lock. After a failure the rest is not run.
+ * flush), without the mount lock. Consecutive writes before any flush
+ * barrier are submitted in parallel via tess_rw_many (§8.1). After a
+ * failure the rest is not run.
  */
+#define TESS_COMMIT_BATCH 64
+
 int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
 			    bool *flushed_files)
 {
+	struct tess_io *ios;
+	struct tess_rw *rws;
 	struct tess_io io;
 	int e = 0;
 
 	if (flushed_files)
 		*flushed_files = false;
-	while (!e && tess_commit_pop_io(c, &io)) {
+	ios = kmalloc_array(TESS_COMMIT_BATCH, sizeof(*ios), GFP_NOIO);
+	rws = kmalloc_array(TESS_COMMIT_BATCH, sizeof(*rws), GFP_NOIO);
+	while (!e) {
+		if (ios && rws) {
+			u32 n = tess_commit_pop_writes(c, ios,
+						       TESS_COMMIT_BATCH);
+
+			if (n > 0) {
+				u32 i;
+
+				for (i = 0; i < n; i++) {
+					rws[i] = (struct tess_rw){
+						.l = {
+							.disk = ios[i].disk,
+							.off = ios[i].off,
+							.len = ios[i].len,
+							.alt = {
+								ios[i].alt[0],
+								ios[i].alt[1],
+							},
+						},
+						.buf = (void *)ios[i].data,
+						.len = ios[i].len,
+						.write = true,
+						.cls = TESS_W_META,
+					};
+				}
+				e = tess_rw_many(s, rws, (int)n);
+				if (e)
+					pr_err("tessera: commit write batch (%u) failed: %d\n",
+					       n, e);
+				continue;
+			}
+		}
+		if (!tess_commit_pop_io(c, &io))
+			break;
 		switch (io.kind) {
 		case TESS_IO_WRITE: {
 			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
@@ -2263,6 +2304,8 @@ int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
 			pr_err("tessera: commit I/O %u on disk %u at %llu failed: %d\n",
 			       io.kind, io.disk, io.off, e);
 	}
+	kfree(rws);
+	kfree(ios);
 	return e ? -EIO : 0;
 }
 

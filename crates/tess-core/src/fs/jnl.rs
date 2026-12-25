@@ -1188,6 +1188,13 @@ impl Journal {
             out.push(IoReq::Write { loc, data, alt });
         }
         push_flushes(&mut out);
+        // Sort home writes by `(disk, off)` so `merge_writes` coalesces
+        // adjacent dirty units (e.g. neighbouring 2 KiB `InodeRec` units in
+        // one 64 KiB inode-file block) across the 64 sharded cache buckets.
+        home.sort_unstable_by_key(|r| match r {
+            IoReq::Write { loc, .. } => (loc.disk, loc.off),
+            _ => (u32::MAX, u64::MAX),
+        });
         // Home without a flush: the group is durable, replay restores
         // them; the next full group flushes them first.
         out.append(&mut home);

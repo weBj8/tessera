@@ -15,6 +15,7 @@
 //! under strictly ascending bucket locks (`Tx::commit_concurrent`).
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -121,12 +122,12 @@ impl Alts {
 
 #[derive(Debug)]
 struct Unit {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     /// Clean on-disk image saved when an existing cached unit is first
     /// dirtied, used by the physiological redo log (`UnitPatch`, §8.1) to
     /// emit compact byte-span deltas instead of full 64 KiB block images.
     /// `None` for clean units or freshly created units (`Tx::create`).
-    base: Option<Vec<u8>>,
+    base: Option<Arc<Vec<u8>>>,
     /// Monotonic generation bumped on every mutation/install/eviction of this unit.
     ver: u64,
     dirty: bool,
@@ -363,6 +364,12 @@ impl CacheBucket {
         }
     }
 
+    fn recycle_arc(&mut self, a: Arc<Vec<u8>>) {
+        if let Ok(v) = Arc::try_unwrap(a) {
+            self.recycle(v);
+        }
+    }
+
     fn take_spare(&mut self, len: usize) -> Vec<u8> {
         let i = self
             .spare
@@ -477,6 +484,9 @@ fn sorted_insert_small<const N: usize>(buf: &mut [usize; N], len: &mut usize, va
     *len += 1;
     true
 }
+
+/// Zero-copy read snapshot `(bytes_arc, gen, verified, already_tagged)`.
+pub type UnitSnapshot = (Arc<Vec<u8>>, u64, bool, bool);
 
 impl<L: LockBackend> Cache<L> {
     pub fn new(cap: usize) -> Self {
@@ -648,17 +658,38 @@ impl<L: LockBackend> Cache<L> {
         }
     }
 
-    /// Snapshot `loc` (`len` bytes) under a single bucket lock, returning
-    /// `(bytes, gen, verified, already_tagged)` for a [`Tx`] read overlay.
+    /// Zero-copy read snapshot of `loc` (`len` bytes) under a single bucket
+    /// lock, returning `(bytes_arc, gen, verified, already_tagged)` for a [`Tx`]
+    /// read overlay (§11.10).
     pub fn snapshot_unit(
         &self,
         loc: Loc,
         len: usize,
         expect_key: Option<TokenKey>,
-    ) -> Result<(Vec<u8>, u64, bool, bool), FsError> {
+    ) -> Result<UnitSnapshot, FsError> {
+        let g = self.bucket_lock(loc).ok_or(FsError::Corrupt)?.lock();
+        let u = g.units.get(&loc).ok_or(FsError::Need)?;
+        if u.data.len() != len {
+            return Err(FsError::Corrupt);
+        }
+        let ver = u.ver;
+        let verified = u.verified;
+        let data = Arc::clone(&u.data);
+        let already_tagged = expect_key.is_some_and(|k| g.loc_key.get(&loc) == Some(&k));
+        Ok((data, ver, verified, already_tagged))
+    }
+
+    /// Mutable copy of `loc` (`len` bytes) in a reused bucket spare buffer
+    /// under a single bucket lock, for copy-on-write mutation (`Tx::write_in`).
+    pub fn snapshot_mut_copy(
+        &self,
+        loc: Loc,
+        len: usize,
+        expect_key: Option<TokenKey>,
+    ) -> Result<(Vec<u8>, u64, bool), FsError> {
         let mut g = self.bucket_lock(loc).ok_or(FsError::Corrupt)?.lock();
-        let (ver, verified, data_len) = match g.units.get(&loc) {
-            Some(u) => (u.ver, u.verified, u.data.len()),
+        let (ver, data_len) = match g.units.get(&loc) {
+            Some(u) => (u.ver, u.data.len()),
             None => return Err(FsError::Need),
         };
         if data_len != len {
@@ -669,7 +700,17 @@ impl<L: LockBackend> Cache<L> {
         if let Some(u) = g.units.get(&loc) {
             buf.extend_from_slice(&u.data);
         }
-        Ok((buf, ver, verified, already_tagged))
+        Ok((buf, ver, already_tagged))
+    }
+
+    /// Copy `src` into a reused spare buffer from `loc`'s bucket pool.
+    pub fn take_spare_copy(&self, loc: Loc, src: &[u8]) -> Vec<u8> {
+        let mut buf = self.bucket_lock(loc).map_or_else(
+            || Vec::with_capacity(src.len()),
+            |m| m.lock().take_spare(src.len()),
+        );
+        buf.extend_from_slice(src);
+        buf
     }
 
     /// Return a spare buffer to `loc`'s bucket pool.
@@ -837,9 +878,9 @@ impl<L: LockBackend> Cache<L> {
                     let ulen = u.data.len();
                     b.bytes -= ulen;
                     self.bytes.fetch_sub(ulen, Ordering::AcqRel);
-                    b.recycle(u.data);
+                    b.recycle_arc(u.data);
                     if let Some(base) = u.base {
-                        b.recycle(base);
+                        b.recycle_arc(base);
                     }
                 }
             }
@@ -998,8 +1039,10 @@ impl<L: LockBackend> Cache<L> {
             if let Some(mut u) = unit {
                 let ulen = u.data.len();
                 u.ver = self.bump_gen();
-                if let Some(bs) = u.base.take() {
-                    self.recycle_at(k, bs);
+                if let Some(bs) = u.base.take()
+                    && let Ok(v) = Arc::try_unwrap(bs)
+                {
+                    self.recycle_at(k, v);
                 }
                 let mut replaced_len = 0usize;
                 let mut replaced_dirty = 0usize;
@@ -1012,9 +1055,9 @@ impl<L: LockBackend> Cache<L> {
                             replaced_dirty = x.data.len();
                             nb.dirty_bytes -= replaced_dirty;
                         }
-                        nb.recycle(x.data);
+                        nb.recycle_arc(x.data);
                         if let Some(bs) = x.base {
-                            nb.recycle(bs);
+                            nb.recycle_arc(bs);
                         }
                     }
                     nb.bytes += ulen;
@@ -1234,7 +1277,7 @@ impl<L: LockBackend> Cache<L> {
                 b.units.insert(
                     loc,
                     Unit {
-                        data,
+                        data: Arc::new(data),
                         base: None,
                         ver,
                         dirty: false,
@@ -1290,9 +1333,9 @@ impl<L: LockBackend> Cache<L> {
                             b.alts.remove(&loc);
                         }
                         let old_key = b.loc_key.remove(&loc);
-                        b.recycle(u.data);
+                        b.recycle_arc(u.data);
                         if let Some(base) = u.base {
-                            b.recycle(base);
+                            b.recycle_arc(base);
                         }
                         return Some((loc, ulen, old_key));
                     }
@@ -1358,29 +1401,29 @@ impl<L: LockBackend> Cache<L> {
                 if u.dirty {
                     old_dirty_len = u.data.len();
                     b.dirty_bytes -= old_dirty_len;
-                    b.recycle(u.data);
+                    b.recycle_arc(u.data);
                     if fresh {
                         if let Some(bs) = u.base {
-                            b.recycle(bs);
+                            b.recycle_arc(bs);
                         }
                         None
                     } else {
                         u.base
                     }
                 } else if fresh {
-                    b.recycle(u.data);
+                    b.recycle_arc(u.data);
                     if let Some(bs) = u.base {
-                        b.recycle(bs);
+                        b.recycle_arc(bs);
                     }
                     None
                 } else {
                     if let Some(bs) = u.base {
-                        b.recycle(bs);
+                        b.recycle_arc(bs);
                     }
                     if u.data.len() == len {
                         Some(u.data)
                     } else {
-                        b.recycle(u.data);
+                        b.recycle_arc(u.data);
                         None
                     }
                 }
@@ -1391,7 +1434,7 @@ impl<L: LockBackend> Cache<L> {
         b.units.insert(
             loc,
             Unit {
-                data,
+                data: Arc::new(data),
                 base: kept_base,
                 ver,
                 dirty: true,
@@ -1444,8 +1487,8 @@ impl<L: LockBackend> Cache<L> {
 
     /// A copy of the cached unit at `loc` (`len` bytes), in a reused buffer.
     pub fn copy_of(&self, loc: Loc, len: usize) -> Result<Vec<u8>, FsError> {
-        match self.snapshot_unit(loc, len, None) {
-            Ok((v, _, _, _)) => Ok(v),
+        match self.snapshot_mut_copy(loc, len, None) {
+            Ok((v, _, _)) => Ok(v),
             Err(FsError::Need) => {
                 self.want(loc, len)?;
                 Err(FsError::Need)
@@ -1492,8 +1535,8 @@ impl<L: LockBackend> Cache<L> {
                     loc: *l,
                     alt,
                     kind: u.kind,
-                    data: &u.data,
-                    base: u.base.as_deref(),
+                    data: u.data.as_slice(),
+                    base: u.base.as_deref().map(Vec::as_slice),
                 });
             }
         }
@@ -1515,11 +1558,12 @@ impl<L: LockBackend> Cache<L> {
                     && u.dirty
                     && u.unsealed
                 {
-                    let p = tess_format::block::peek(&u.data);
-                    if p.is_some() && tess_format::block::set_lsn(&mut u.data, v).is_ok() {
+                    let data = Arc::make_mut(&mut u.data);
+                    let p = tess_format::block::peek(data);
+                    if p.is_some() && tess_format::block::set_lsn(data, v).is_ok() {
                         stamped = true;
                     }
-                    let _ = tess_format::block::reseal(&mut u.data);
+                    let _ = tess_format::block::reseal(data);
                     u.unsealed = false;
                     if let (true, Some(p)) = (tracing, p) {
                         ev.push((l, p));
@@ -1607,7 +1651,7 @@ impl<L: LockBackend> Cache<L> {
                     let base = u.base.take();
                     b.fifo.push_back(l);
                     if let Some(bs) = base {
-                        b.recycle(bs);
+                        b.recycle_arc(bs);
                     }
                 }
             }
@@ -1635,7 +1679,7 @@ impl<L: LockBackend> Cache<L> {
                     b.pinned.insert(l);
                     any_pinned = true;
                     if let Some(bs) = base {
-                        b.recycle(bs);
+                        b.recycle_arc(bs);
                     }
                 }
             }
@@ -1681,9 +1725,12 @@ impl<L: LockBackend> Cache<L> {
             }
             let old_key = b.loc_key.remove(&loc);
             if let Some(base) = u.base {
-                b.recycle(base);
+                b.recycle_arc(base);
             }
-            (u.data, old_key)
+            (
+                Arc::try_unwrap(u.data).unwrap_or_else(|a| (*a).clone()),
+                old_key,
+            )
         };
         if let Some(k) = old_key {
             self.untag_key(k, loc);
@@ -1703,9 +1750,9 @@ impl<L: LockBackend> Cache<L> {
                 b.bytes -= ulen;
                 self.bytes.fetch_sub(ulen, Ordering::AcqRel);
                 let old_key = b.loc_key.remove(&loc);
-                b.recycle(u.data);
+                b.recycle_arc(u.data);
                 if let Some(base) = u.base {
-                    b.recycle(base);
+                    b.recycle_arc(base);
                 }
                 old_key
             } else {
@@ -1797,7 +1844,7 @@ impl<L: LockBackend> Cache<L> {
         for m in &self.buckets {
             let b = m.lock();
             for (_, u) in b.units.range(at..end) {
-                out.push((u.data.clone(), u.kind));
+                out.push(((*u.data).clone(), u.kind));
             }
         }
         if out.is_empty() {
@@ -1808,7 +1855,7 @@ impl<L: LockBackend> Cache<L> {
                     if a.iter().any(inside)
                         && let Some(u) = b.units.get(loc)
                     {
-                        out.push((u.data.clone(), u.kind));
+                        out.push(((*u.data).clone(), u.kind));
                     }
                 }
             }
@@ -1824,7 +1871,7 @@ impl<L: LockBackend> Cache<L> {
         };
         let Some(good) = self
             .bucket_lock(loc)
-            .and_then(|m| m.lock().units.get(&loc).map(|u| u.data.clone()))
+            .and_then(|m| m.lock().units.get(&loc).map(|u| (*u.data).clone()))
         else {
             return;
         };
@@ -1995,9 +2042,9 @@ pub struct Effects {
 #[derive(Clone, Default)]
 pub struct Tx {
     w: BTreeMap<Loc, (Vec<u8>, u16)>,
-    /// Read snapshots `(bytes, verified)` taken from [`Cache`] under single-bucket
-    /// locks during this op.
-    r: BTreeMap<Loc, (Vec<u8>, bool)>,
+    /// Zero-copy read snapshots `(bytes_arc, verified)` taken from [`Cache`]
+    /// under single-bucket locks during this op.
+    r: BTreeMap<Loc, (Arc<Vec<u8>>, bool)>,
     /// Generation of every unit read from [`Cache`] (`src_loc -> gen`), validated
     /// atomically at [`Tx::commit_concurrent`].
     read_set: BTreeMap<Loc, u64>,
@@ -2238,8 +2285,8 @@ impl Tx {
         self.read_in(cache, None, loc, len)
     }
 
-    /// Writable copy of a unit (moves an existing read snapshot with zero
-    /// extra memcpy when already read into `self.r`).
+    /// Writable copy of a unit (copies from an existing zero-copy read snapshot
+    /// or cache unit into a bucket spare buffer).
     pub fn write_in<L: LockBackend>(
         &mut self,
         cache: &Cache<L>,
@@ -2250,12 +2297,15 @@ impl Tx {
     ) -> Result<&mut [u8], FsError> {
         if !self.w.contains_key(&loc) {
             let src = self.src(loc);
-            let buf = if let Some((b, _)) = self.r.remove(&src) {
-                b
+            let buf = if let Some((arc, _)) = self.r.remove(&src) {
+                if arc.len() != len {
+                    return Err(FsError::Corrupt);
+                }
+                cache.take_spare_copy(src, &arc)
             } else {
                 let expect_key = self.tags.get(&src).copied();
-                match cache.snapshot_unit(src, len, expect_key) {
-                    Ok((b, ver, _, already_tagged)) => {
+                match cache.snapshot_mut_copy(src, len, expect_key) {
+                    Ok((b, ver, already_tagged)) => {
                         self.read_set.entry(src).or_insert(ver);
                         if already_tagged {
                             self.tags.remove(&src);
@@ -2321,30 +2371,22 @@ impl Tx {
         self.w.is_empty() && self.zero.is_empty() && self.data.is_empty() && self.freed.is_empty()
     }
 
-    /// Drop an aborted transaction: its unit copies go back to bucket spare pools.
+    /// Drop an aborted transaction: its modified unit copies go back to bucket spare pools.
     #[inline(never)]
     pub fn discard<L: LockBackend>(&mut self, cache: &Cache<L>) {
         for (loc, (data, _)) in core::mem::take(&mut self.w) {
             cache.recycle_at(loc, data);
         }
-        for (loc, (data, _)) in core::mem::take(&mut self.r) {
-            cache.recycle_at(loc, data);
-        }
+        self.r.clear();
     }
 
     /// Restore this transaction to `saved`, recycling any unit buffers allocated after.
     #[inline(never)]
     pub fn rollback_to<L: LockBackend>(&mut self, saved: Self, cache: &Cache<L>) {
         let old_w = core::mem::take(&mut self.w);
-        let old_r = core::mem::take(&mut self.r);
         *self = saved;
         for (loc, (data, _)) in old_w {
             if !self.w.contains_key(&loc) {
-                cache.recycle_at(loc, data);
-            }
-        }
-        for (loc, (data, _)) in old_r {
-            if !self.r.contains_key(&loc) {
                 cache.recycle_at(loc, data);
             }
         }
@@ -2352,9 +2394,7 @@ impl Tx {
 
     /// Merge into the cache (exclusive `&mut Fs` path); returns the side effects.
     pub fn apply<L: LockBackend>(mut self, cache: &Cache<L>) -> Effects {
-        for (loc, (data, _)) in core::mem::take(&mut self.r) {
-            cache.recycle_at(loc, data);
-        }
+        self.r.clear();
         let x = self.x.map(|b| *b).unwrap_or_default();
         for (old, new, len) in &x.moves {
             cache.rekey(*old, *new, *len);
@@ -2497,17 +2537,8 @@ impl Tx {
             }
         }
 
-        // Recycle read snapshots directly into the already-locked buckets.
-        for (loc, (data, _)) in core::mem::take(&mut self.r) {
-            let bidx = cache_bucket_of(loc);
-            if let Some(p) = cb_idxs
-                .get(..cb_len)
-                .and_then(|s| s.iter().position(|&x| x == bidx))
-                && let Some(Some(g)) = cb_guards.get_mut(p)
-            {
-                g.recycle(data);
-            }
-        }
+        // Drop zero-copy read snapshots before applying mutations.
+        self.r.clear();
 
         // Validate tokens while holding cache buckets (order: CACHE_BUCKET -> LOCKS_BUCKET).
         if locks.is_enabled() && lb_len > 0 {
@@ -2729,9 +2760,7 @@ impl Tx {
         cache: &Cache<L>,
         locks: &super::Locks<L>,
     ) -> Result<Effects, CommitAbort> {
-        for (loc, (data, _)) in core::mem::take(&mut self.r) {
-            cache.recycle_at(loc, data);
-        }
+        self.r.clear();
         if locks.is_enabled() {
             for (&key, &mode) in &self.keys {
                 if !locks.covers(&key, mode) {

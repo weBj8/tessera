@@ -398,7 +398,7 @@ fn mutable_ino(ino: u64) -> bool {
 /// cleanly on `NoSpace` without leaving partial indirect blocks.
 pub(crate) struct Savepoint {
     tx: ::alloc::boxed::Box<cache::Tx>,
-    cursor: alloc::Cursor,
+    cursor: Option<alloc::Cursor>,
     segs_len: usize,
     ifile_changed: bool,
     data_nospace: bool,
@@ -411,9 +411,13 @@ impl<L: LockBackend> Ctx<'_, L> {
             Some(op) => op.segs_added.len(),
             None => self.alloc.segs_added_len(),
         };
+        // Concurrent operations defer all stripe allocation hints into
+        // `tx.x.alloc_hints`, so only exclusive `&mut Fs` paths need a full
+        // `AllocState::cursor()` snapshot.
+        let cursor = self.op.is_none().then(|| self.alloc.cursor());
         Savepoint {
             tx: self.tx.clone(),
-            cursor: self.alloc.cursor(),
+            cursor,
             segs_len,
             ifile_changed: self.ifile_changed,
             data_nospace: self.data_nospace,
@@ -423,7 +427,9 @@ impl<L: LockBackend> Ctx<'_, L> {
     #[inline(never)]
     pub(crate) fn rollback(&mut self, sp: Savepoint) {
         self.tx.rollback_to(*sp.tx, self.cache);
-        self.alloc.restore(sp.cursor);
+        if let Some(cursor) = sp.cursor {
+            self.alloc.restore(cursor);
+        }
         if let Some(op) = self.op.as_deref_mut() {
             while op.segs_added.len() > sp.segs_len {
                 if let Some(k) = op.segs_added.pop() {

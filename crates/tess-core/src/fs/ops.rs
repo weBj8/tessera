@@ -6339,6 +6339,15 @@ impl<L: LockBackend> Fs<L> {
     }
 
     pub fn next_inode_keys(&self, n: usize, files: bool) -> Vec<TokenKey> {
+        self.next_inode_keys_near(n, files, None)
+    }
+
+    pub fn next_inode_keys_near(
+        &self,
+        n: usize,
+        files: bool,
+        target_unit: Option<u64>,
+    ) -> Vec<TokenKey> {
         if !self.locks.is_enabled()
             || self.failed
             || self.is_read_only()
@@ -6349,7 +6358,7 @@ impl<L: LockBackend> Fs<L> {
         // The inode maps are read under their tokens, held already.
         let slot = self.ino_slot;
         self.run_probe(|c| {
-            let inos = c.next_inodes(n, slot);
+            let inos = c.next_inodes_near(n, slot, target_unit);
             let mut keys: Vec<TokenKey> = Vec::new();
             let mut unit = None;
             for ino in inos {
@@ -7979,9 +7988,40 @@ impl<L: LockBackend> Fs<L> {
         }))
     }
 
-    /// The I/O of commit `c` ([`Fs::sync_begin`]) is done: durable when
-    /// `ok`, else failed (an I/O error: no further changes, as after a
-    /// failed [`Fs::sync`]).
+    /// [`Fs::checkpoint`] with its I/O handed to the embedder so checkpoint
+    /// disk writes and flushes run without the mount lock (§9.5), finished by
+    /// [`Fs::sync_end`]. Returns `None` if the journal is already checkpointed.
+    pub fn checkpoint_begin(&mut self) -> Result<Option<CommitIo>, FsError> {
+        self.no_open_commit()?;
+        if self.failed {
+            return Err(FsError::Io);
+        }
+        if self.cache.dirty_bytes() > 0 {
+            self.why = "checkpoint with uncommitted metadata";
+            return Err(FsError::Inval);
+        }
+        let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
+        let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
+        let ios = j.checkpoint(geo)?;
+        if ios.is_empty() {
+            self.replay_keys.clear();
+            self.replay_untagged = None;
+            return Ok(None);
+        }
+        let id = self.commit_next;
+        self.commit_next += 1;
+        self.commit_open = Some(id);
+        self.commit_prune_tail = Some(u64::MAX);
+        self.commit_prev_from = None;
+        Ok(Some(CommitIo {
+            id,
+            ios: ios.into(),
+        }))
+    }
+
+    /// The I/O of commit `c` ([`Fs::sync_begin`] or [`Fs::checkpoint_begin`])
+    /// is done: durable when `ok`, else failed (an I/O error: no further
+    /// changes, as after a failed [`Fs::sync`]).
     pub fn sync_end(&mut self, c: &CommitIo, ok: bool) {
         if self.commit_open != Some(c.id) {
             return;
@@ -7992,7 +8032,12 @@ impl<L: LockBackend> Fs<L> {
         self.cache.unpin();
         if ok {
             if let Some(t) = prune_tail {
-                self.replay_keys.retain(|_, lsn| *lsn >= t);
+                if t == u64::MAX {
+                    self.replay_keys.clear();
+                    self.replay_untagged = None;
+                } else {
+                    self.replay_keys.retain(|_, lsn| *lsn >= t);
+                }
             }
             if let Some(j) = self.jnl.as_mut() {
                 j.release();
@@ -9575,6 +9620,12 @@ impl CommitIo {
         let first = self.ios.pop_front()?;
         Some(merge_writes(first, &mut self.ios))
     }
+
+    /// Whether the next queued I/O is a write (so the caller can batch
+    /// consecutive writes before any flush barrier).
+    pub fn peek_is_write(&self) -> bool {
+        matches!(self.ios.front(), Some(IoReq::Write { .. }))
+    }
 }
 
 /// Inode file blocks mapped at once when it grows (4096 inodes, 4 MiB):
@@ -9765,16 +9816,24 @@ pub(super) fn alloc_and_init_inode<L: LockBackend>(
 ) -> Result<(u64, u32), FsError> {
     if c.pool0_meta_low() {
         c.alloc.with_mgr_mut(|m| m.ifile_checked_lbs.clear());
+        if let Some(ino) = c.alloc_ino_in_mapped(for_slot)? {
+            let gen_ = init_record(c, ino)?;
+            return Ok((ino, gen_));
+        }
     }
-    let sp = c.savepoint();
-    let ino = c.alloc_ino(for_slot)?;
+    let (r, a, exp, ino, hint) = c.find_free_ino(for_slot)?;
     let lb = ino / c.geo.inodes_per_block();
-    let check_needed = lb > 0
-        && c.locks.is_enabled()
+    // Fast path: `INODE_FILE` block `lb` is already mapped, so `init_record`
+    // cannot allocate metadata blocks or fail with `NoSpace`; skip `savepoint()`.
+    if lb == 0 || (c.view.is_none() && c.cache.ifile_contains(lb)) || ifile_is_mapped(c, lb)? {
+        c.claim_ino(r, &a, &exp, ino, hint)?;
+        let gen_ = init_record(c, ino)?;
+        return Ok((ino, gen_));
+    }
+    let check_needed = c.locks.is_enabled()
         && c.alloc
             .with_mgr(|m| m.view.is_some() && !m.ifile_checked_lbs.contains(&lb))
-        && !c.pool0_meta_low()
-        && !ifile_is_mapped(c, lb)?;
+        && !c.pool0_meta_low();
     if check_needed {
         c.alloc.with_mgr_mut(|m| {
             if m.ifile_checked_lbs.len() >= 128 {
@@ -9784,6 +9843,8 @@ pub(super) fn alloc_and_init_inode<L: LockBackend>(
         });
         return Err(FsError::NeedAlloc);
     }
+    let sp = c.savepoint();
+    c.claim_ino(r, &a, &exp, ino, hint)?;
     match init_record(c, ino) {
         Ok(gen_) => Ok((ino, gen_)),
         Err(FsError::NoSpace) => {

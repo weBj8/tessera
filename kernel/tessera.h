@@ -663,8 +663,8 @@ struct tess_sb {
 	DECLARE_BITMAP(reap_nodes, 256);
 	struct delayed_work reap_work;
 	/* Gives back the tokens of inode record units freed here
-	 * (tess_shed_work, §9.8); queued after each batch of reaps. */
-	struct work_struct shed_work;
+	 * (tess_shed_work, §9.8); coalesced via delayed work after reaps. */
+	struct delayed_work shed_work;
 	/* Bounded token cache reclamation (§9.5): tracks approximate cached
 	 * token count, shrinker demand, VFS-evicted user inodes, and background
 	 * reclaim work. */
@@ -1647,6 +1647,7 @@ int tess_commit_unlocked(struct tess_sb *s, bool full);
 int tess_commit_revoke_unlocked(struct tess_sb *s);
 int tess_commit_unlocked_flushed(struct tess_sb *s, bool full,
 				 bool *flushed_files);
+int tess_checkpoint_unlocked(struct tess_sb *s);
 void tess_commit_work(struct work_struct *w);
 /* With the mount lock: wait until the periodic commit's I/O ended
  * (TESS_NEED_COMMIT); the lock is dropped meanwhile. */
