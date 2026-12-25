@@ -6,7 +6,7 @@ exclude = ["fuzz", "crates/tess-mbt"]
 [workspace.package]
 edition = "2024"
 license = "GPL-2.0-only"
-version = "1.8.2"
+version = "1.8.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
