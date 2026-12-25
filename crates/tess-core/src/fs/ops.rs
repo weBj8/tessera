@@ -4971,6 +4971,75 @@ impl<L: LockBackend> Fs<L> {
         Ok(())
     }
 
+    /// Number of `(pool, region)` units covered by a `TRIM` job (§18.2).
+    /// `arg == 0`: every pool; `arg == pool_id + 1`: only `pool_id`.
+    pub fn trim_units(&self, arg: u32) -> u64 {
+        let Some(geo) = self.geo.as_ref() else {
+            return 0;
+        };
+        if arg == 0 {
+            geo.pools.len() as u64 * u64::from(geo.n_regions)
+        } else {
+            let pid = (arg - 1) as u16;
+            if geo.pools.iter().any(|p| p.id == pid) {
+                u64::from(geo.n_regions)
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Map a 0-based `TRIM` job unit index into `(pool_id, region)` (§18.2).
+    pub fn trim_unit_target(&self, arg: u32, unit: u64) -> Option<(u16, u32)> {
+        let geo = self.geo.as_ref()?;
+        let nr = u64::from(geo.n_regions);
+        if nr == 0 {
+            return None;
+        }
+        if arg == 0 {
+            let pidx = (unit / nr) as usize;
+            let region = (unit % nr) as u32;
+            geo.pools.get(pidx).map(|p| (p.id, region))
+        } else {
+            let pid = (arg - 1) as u16;
+            if unit < nr && geo.pools.iter().any(|p| p.id == pid) {
+                Some((pid, unit as u32))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Gather up to `max_spans` contiguous free-block spans (at most
+    /// `max_blocks` 64 KiB blocks total) in `(pool, region)` starting at
+    /// `(disk_pos, from_block)` and register them in `AllocState::trim_busy`
+    /// (§18.2).
+    pub fn trim_next(
+        &mut self,
+        pool: u16,
+        region: u32,
+        disk_pos: u32,
+        from_block: u64,
+        max_spans: usize,
+        max_blocks: u64,
+    ) -> Result<(Vec<super::TrimSpan>, u32, u64, bool), FsError> {
+        self.ready()?;
+        self.run(|c| c.trim_next(pool, region, disk_pos, from_block, max_spans, max_blocks))
+    }
+
+    /// Release spans previously reserved by [`Self::trim_next`] after their
+    /// discard I/O (and any `NsdSettle`) has completed (§18.2).
+    pub fn trim_release(&self, spans: &[super::TrimSpan]) {
+        if spans.is_empty() {
+            return;
+        }
+        let raw: Vec<(u32, u64, u64)> = spans
+            .iter()
+            .map(|s| (s.disk, s.start_block, s.start_block + s.n_blocks))
+            .collect();
+        self.alloc.trim_busy_remove(&raw);
+    }
+
     /// Repair the metadata copies on disk `disk` of the inodes in
     /// `from..to` (system inodes included), at most `max` of them (§12.7;
     /// [`Ctx::repair_meta_of`]): under the barrier in `XW`, so every node

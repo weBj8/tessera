@@ -396,7 +396,7 @@ tess policy show fs4
 tess policy run fs4                      # submit cluster policy job on coordinator (`--no-wait` to return immediately)
 tess policy run fs4 /mnt/fs4 --dry-run   # local run over a mount/subtree: what MIGRATE, DELETE and LIST rules would do
 tess policy run fs4 /mnt/fs4 --workers 8
-tess cluster set --auto-policy-secs 60 --auto-repack-secs 0 --file-heat-period-mins 60 --file-heat-loss-pct 10
+tess cluster set --auto-policy-secs 60 --auto-repack "" --file-heat-period-mins 60 --file-heat-loss-pct 10
 ```
 
 For fast cleanup of large directory trees, `tess rm -rf [--jobs N] PATH...`
@@ -671,8 +671,12 @@ tess fs add-disk fs4 h3@slow:dataOnly      # on a node that mounts fs4 (or with 
 tess fs restripe fs4                       # spread every file over its pool's disks (job)
 tess fs remove-disk fs4 h1                 # online: empty the disk, then drop it (job)
 tess fs migrate fs4 --to slow              # move all data to one pool (job)
-tess job list                              # progress
-tess job wait 3                            # exit status 1 unless the job finished
+tess fs trim fs4                           # reclaim free blocks via NSD discard (non-blocking job; --pool POOL, --wait)
+tess cluster set --auto-trim "0 3 1 * *"   # automatic monthly trim at 03:00 UTC on day 1 ("" disables)
+tess cluster set --auto-repack "30 20 * * *"  # automatic daily policy repack at 20:30 UTC ("" disables)
+tess job list                              # summary and progress of recent jobs
+tess job show 3                            # detailed progress and active claims of one job
+tess job wait 3                            # live progress; exit status 1 unless the job finished
 tess job cancel 3
 ```
 
@@ -885,7 +889,8 @@ Every `tess` command and the IBM Storage Scale command it stands for:
 | `mmcrfileset`, `mmlinkfileset`, `mmunlinkfileset`, `mmchfileset`, `mmdelfileset`, `mmlsfileset` | `tess fileset create`, `link`, `unlink`, `set-max-inodes`, `delete`, `list`, `of` |
 | `mmcrsnapshot`, `mmdelsnapshot`, `mmlssnapshot` | `tess snapshot create`, `delete`, `list` |
 | `mmsetquota`, `mmrepquota` | `tess quota set`, `report` |
-| (`mmrestripefs` progress) | `tess job list`, `wait`, `cancel` |
+| `mmreclaimspace` | `tess fs trim [--pool POOL] [--wait]` |
+| (`mmrestripefs` progress) | `tess job list`, `show`, `wait`, `cancel` |
 | `mmchconfig release=LATEST` | `tess upgrade status`, `commit` |
 | `mmperfmon query` | `tess metrics`, `:9273/metrics` |
 | `mmchnode --ces-enable`, `mmces service enable S3` | `tess s3 node add`, `remove`, `list`; `tess s3 set`, `show` |

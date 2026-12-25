@@ -199,6 +199,10 @@ enum UpgradeCmd {
 enum JobCmdCli {
     /// Jobs with their progress.
     List,
+    /// Show detailed status, progress and active claims of one job.
+    Show {
+        id: u64,
+    },
     /// Wait until a job ends; exit status 1 unless it is done.
     Wait {
         id: u64,
@@ -451,6 +455,18 @@ enum FsCmd {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Reclaim free blocks on a file system via NSD discard (`mmreclaimspace`,
+    /// feature level 16, §18.2). Submits a cluster job and returns immediately
+    /// unless `--wait` is given.
+    Trim {
+        name: String,
+        /// Limit space reclamation to one storage pool (default: all pools).
+        #[arg(long)]
+        pool: Option<String>,
+        /// Block and print live progress until the trim job finishes.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Remove a disk (named by its first NSD) while the file system stays
     /// in use (§18.2, GPFS `mmdeldisk`): new blocks stop going to it, a
     /// job moves its metadata and data elsewhere, then it leaves the file
@@ -590,9 +606,16 @@ enum ClusterCmd {
         /// Automatic watermark policy check interval in seconds (0: off, §17.3).
         #[arg(long)]
         auto_policy_secs: Option<u64>,
-        /// Periodic full policy repack interval in seconds (0: off, §17.3).
+        /// UTC 5-field cron schedule (or `@hourly`, `@daily`, `@weekly`,
+        /// `@monthly`; empty string disables) for automatic full policy
+        /// repack jobs (§17.3, §18.2).
         #[arg(long)]
-        auto_repack_secs: Option<u64>,
+        auto_repack: Option<String>,
+        /// UTC 5-field cron schedule (or `@hourly`, `@daily`, `@weekly`,
+        /// `@monthly`; empty string disables) for automatic cluster space
+        /// reclamation (`trim`, feature level 16+, §18.2).
+        #[arg(long)]
+        auto_trim: Option<String>,
         /// `FILE_HEAT` tracking period in minutes (0: off, §17.4).
         #[arg(long)]
         file_heat_period_mins: Option<u32>,
@@ -887,7 +910,8 @@ fn run(cli: Cli) -> Res {
             ping_ms,
             peer_timeout_ms,
             auto_policy_secs,
-            auto_repack_secs,
+            auto_repack,
+            auto_trim,
             file_heat_period_mins,
             file_heat_loss_pct,
             auto_nsd_start,
@@ -909,8 +933,11 @@ fn run(cli: Cli) -> Res {
                 if let Some(v) = auto_policy_secs {
                     c.params.auto_policy_secs = v;
                 }
-                if let Some(v) = auto_repack_secs {
-                    c.params.auto_repack_secs = v;
+                if let Some(v) = &auto_repack {
+                    c.params.auto_repack = v.trim().to_owned();
+                }
+                if let Some(v) = &auto_trim {
+                    c.params.auto_trim = v.trim().to_owned();
                 }
                 if let Some(v) = file_heat_period_mins {
                     c.params.file_heat_period_mins = v;
@@ -929,13 +956,14 @@ fn run(cli: Cli) -> Res {
             })?;
             let p = &c.params;
             println!(
-                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack_secs {} file_heat_period_mins {} file_heat_loss_pct {} auto_nsd_start {} auto_remount {}, epoch {}",
+                "lease_ms {} failure_ms {} ping_ms {} peer_timeout_ms {} auto_policy_secs {} auto_repack {:?} auto_trim {:?} file_heat_period_mins {} file_heat_loss_pct {} auto_nsd_start {} auto_remount {}, epoch {}",
                 p.lease_ms,
                 p.failure_ms,
                 p.ping_ms,
                 p.peer_timeout_ms,
                 p.auto_policy_secs,
-                p.auto_repack_secs,
+                p.auto_repack,
+                p.auto_trim,
                 p.file_heat_period_mins,
                 p.file_heat_loss_pct,
                 p.auto_nsd_start,
@@ -1831,6 +1859,27 @@ fn run(cli: Cli) -> Res {
                 job_wait(&api, id)?;
             }
         }
+        Cmd::Fs(FsCmd::Trim { name, pool, wait }) => {
+            let c = api.require()?;
+            let f = c
+                .filesystems
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or("no such file system")?;
+            let arg = match pool.as_deref() {
+                Some(p) => u32::from(f.pool_id(p).ok_or("no such pool")?) + 1,
+                None => 0,
+            };
+            let id = job_submit(&api, &name, tess_proto::ctl::job_kind::TRIM, arg)?;
+            if wait {
+                println!("trim of {name}: job {id}");
+                job_wait(&api, id)?;
+            } else {
+                println!(
+                    "trim of {name}: job {id} (run 'tess job show {id}' or 'tess job wait {id}' to track progress)"
+                );
+            }
+        }
         Cmd::Fs(FsCmd::RemoveDisk { name, disk, force }) => {
             use tess_format::desc::DiskStatus;
             let c = api.require()?;
@@ -1904,21 +1953,46 @@ fn run(cli: Cli) -> Res {
         Cmd::Job(JobCmdCli::List) => {
             let c = api.require()?;
             println!(
-                "{:>4}  {:<12} {:<10} {:<10} {:>7} {:>9} {:>9}  ERROR",
-                "ID", "FS", "KIND", "STATE", "CHUNKS", "INODES", "MOVED"
+                "{:>4}  {:<12} {:<14} {:<10} {:<15} {:<26}  ERROR",
+                "ID", "FS", "KIND", "STATE", "PROGRESS", "WORK"
             );
             for j in &c.jobs {
                 println!(
-                    "{:>4}  {:<12} {:<10} {:<10} {:>7} {:>9} {:>9}  {}",
+                    "{:>4}  {:<12} {:<14} {:<10} {:<15} {:<26}  {}",
                     j.id,
                     j.fs,
                     job_kind_name(j.kind),
                     format!("{:?}", j.state).to_lowercase(),
-                    j.chunks_done,
-                    j.inodes,
-                    j.moved,
+                    job_progress_str(j),
+                    job_work_str(j),
                     j.error
                 );
+            }
+        }
+        Cmd::Job(JobCmdCli::Show { id }) => {
+            let c = api.require()?;
+            let j = c
+                .jobs
+                .iter()
+                .find(|j| j.id == id)
+                .ok_or_else(|| format!("no job {id}"))?;
+            println!("job {} ({} on {})", j.id, job_kind_name(j.kind), j.fs);
+            println!("  state:    {}", format!("{:?}", j.state).to_lowercase());
+            println!("  progress: {}", job_progress_str(j));
+            println!("  work:     {}", job_work_str(j));
+            if !j.claims.is_empty() {
+                let unit = if j.kind == tess_proto::ctl::job_kind::TRIM {
+                    "regions"
+                } else {
+                    "inodes"
+                };
+                println!("  active claims ({}):", j.claims.len());
+                for cl in &j.claims {
+                    println!("    node {}: {}..{} ({unit})", cl.node, cl.from, cl.to);
+                }
+            }
+            if !j.error.is_empty() {
+                println!("  error:    {}", j.error);
             }
         }
         Cmd::Job(JobCmdCli::Wait { id }) => job_wait(&api, id)?,
@@ -2677,7 +2751,33 @@ fn job_kind_name(k: u8) -> &'static str {
         tess_proto::ctl::job_kind::REPAIR => "repair",
         tess_proto::ctl::job_kind::REPLICATE_META => "replicate-meta",
         tess_proto::ctl::job_kind::POLICY => "policy",
+        tess_proto::ctl::job_kind::TRIM => "trim",
         _ => "?",
+    }
+}
+
+fn job_progress_str(j: &tesserad::config::Job) -> String {
+    use tesserad::config::JobState;
+    if let Some(total) = j.total_chunks() {
+        let done = if j.state == JobState::Done {
+            total
+        } else {
+            j.chunks_done.min(total)
+        };
+        let pct = (done * 100) / total.max(1);
+        format!("{done}/{total} ({pct}%)")
+    } else if j.state == JobState::Done {
+        format!("{} chunks (100%)", j.chunks_done)
+    } else {
+        format!("{} chunks", j.chunks_done)
+    }
+}
+
+fn job_work_str(j: &tesserad::config::Job) -> String {
+    if j.kind == tess_proto::ctl::job_kind::TRIM {
+        format!("{} regions, {} trimmed", j.inodes, human(j.moved * 65_536))
+    } else {
+        format!("{} inodes, {} blocks moved", j.inodes, j.moved)
     }
 }
 
@@ -2773,8 +2873,11 @@ fn job_wait(api: &tesserad::api::Client, id: u64) -> Result<(), Box<dyn std::err
             .find(|j| j.id == id)
             .ok_or_else(|| format!("no job {id}"))?;
         let line = format!(
-            "job {id}: {:?}, {} chunks, {} inodes, {} blocks moved",
-            j.state, j.chunks_done, j.inodes, j.moved
+            "job {id} ({}): {:?}, {}, {}",
+            job_kind_name(j.kind),
+            j.state,
+            job_progress_str(j),
+            job_work_str(j)
         );
         if line != last {
             println!("{line}");

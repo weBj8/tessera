@@ -556,6 +556,10 @@ msgs! {
     /// The write the sender sent as `xid` has ended, or never starts, once
     /// this is answered.
     pub struct NsdSettle { pub nsd_id: [u8; 16], pub xid: u64 }
+    /// Discard (UNMAP/TRIM) `nsect` 512-byte sectors starting at `sector`
+    /// on `nsd_id` (feature level 16, §13.5, §18.2).
+    #[wire(check)]
+    pub struct NsdDiscard { pub nsd_id: [u8; 16], pub sector: u64, pub nsect: u32 }
     pub struct NsdInfoReply { pub size: u64, pub sector_size: u32, pub wcache: bool, pub pi: bool, pub state: u8 }
 }
 
@@ -573,6 +577,15 @@ impl NsdWrite {
         if self.flags & !nsd_flags::ALL != 0 {
             return Err(WireError::NonZeroReserved);
         }
+        if self.nsect == 0 || self.sector.checked_add(u64::from(self.nsect)).is_none() {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl NsdDiscard {
+    pub fn check(&self) -> Result<(), WireError> {
         if self.nsect == 0 || self.sector.checked_add(u64::from(self.nsect)).is_none() {
             return Err(WireError::Invalid);
         }

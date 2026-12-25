@@ -336,6 +336,8 @@ int tess_nsd_call_once(u32 server, const u8 nsd_id[16], u32 op, u64 off,
 		       void *buf, size_t len, u64 *size);
 int tess_nsd_write_once(u32 server, const u8 nsd_id[16], u64 off, void *buf,
 			size_t len, u64 *unsure);
+int tess_nsd_discard_once(u32 server, const u8 nsd_id[16], u64 off, size_t len,
+			  u64 *unsure);
 int tess_nsd_call(u32 server, const u8 nsd_id[16], u32 op, u64 off, void *buf,
 		  size_t len, u64 *size);
 /* One attempt: -EBUSY if a holder refused (a held flock). */
@@ -1498,6 +1500,8 @@ extern const struct export_operations tess_export_ops;
 /* blk/disk.c */
 int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		 bool write);
+int tess_bdev_discard(struct block_device *bdev, u64 off, u64 len);
+int tess_disk_discard(struct tess_sb *s, u32 disk, u64 off, u64 len);
 int tess_disks_open(struct tess_sb *s);
 int tess_disks_grow(struct tess_sb *s);
 void tess_disks_shrink(struct tess_sb *s, u32 n);

@@ -197,6 +197,11 @@
 #define TESS_SERVE_SETTLE 5
 
 /**
+ * Discard (UNMAP/TRIM) `size` bytes starting at `off` (§13.5, §18.2).
+ */
+#define TESS_SERVE_DISCARD 6
+
+/**
  * Errors returned by entry points (negated errno values).
  */
 #define TESS_EINVAL -22
@@ -615,6 +620,12 @@
  * Give every metadata block the metadata copies (§12).
  */
 #define TESS_JOB_REPLICATE_META 5
+
+/**
+ * Reclaim free 64 KiB blocks via `NsdDiscard` across allocation regions
+ * (`tess fs trim`, §18.2).
+ */
+#define TESS_JOB_TRIM 7
 
 /**
  * `tess_migrate.how` of a block lost with a removed disk (no copy).
@@ -1192,6 +1203,17 @@ struct tess_meta_event {
   uint64_t logical;
   uint64_t base;
   uint64_t lsn;
+};
+
+/**
+ * One contiguous free-block span returned by [`tess_fs_trim_next`] (§18.2).
+ */
+struct tess_trim_span {
+  uint32_t disk;
+  uint64_t start_block;
+  uint64_t n_blocks;
+  uint64_t byte_off;
+  uint64_t byte_len;
 };
 
 /**
@@ -3008,6 +3030,58 @@ uint32_t tess_fs_take_meta_events(struct tess_fs *f, struct tess_meta_event *out
  * `buf` readable for `len` bytes.
  */
 bool tess_block_bad_crc(const uint8_t *buf, size_t len);
+
+/**
+ * Number of `(pool, region)` units covered by a `TESS_JOB_TRIM` job (§18.2).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_trim_units(const struct tess_fs *f, uint32_t arg);
+
+/**
+ * Map a 0-based `TESS_JOB_TRIM` unit index to `(pool, region)` (§18.2).
+ * Returns 1 if `unit` is in range, 0 otherwise.
+ *
+ * # Safety
+ * `f` must be live; outputs writable.
+ */
+uint8_t tess_fs_trim_unit_target(const struct tess_fs *f,
+                                 uint32_t arg,
+                                 uint64_t unit,
+                                 uint16_t *pool_out,
+                                 uint32_t *region_out);
+
+/**
+ * Gather up to `cap` contiguous free-block spans (at most `max_blocks`
+ * 64 KiB blocks total) in `(pool, region)` starting at `(disk_pos, from_block)`
+ * and mark them busy against local allocations until [`tess_fs_trim_release`]
+ * (§18.2).
+ *
+ * # Safety
+ * `f` must be live (exclusive mount lock); `out` writable for `cap` entries;
+ * scalar outputs writable.
+ */
+int32_t tess_fs_trim_next(struct tess_fs *f,
+                          uint16_t pool,
+                          uint32_t region,
+                          uint32_t disk_pos,
+                          uint64_t from_block,
+                          struct tess_trim_span *out,
+                          uint32_t cap,
+                          uint64_t max_blocks,
+                          uint32_t *n_out,
+                          uint32_t *next_disk,
+                          uint64_t *next_block,
+                          uint8_t *more);
+
+/**
+ * Release trim spans previously reserved by [`tess_fs_trim_next`] (§18.2).
+ *
+ * # Safety
+ * `f` must be live; `spans` readable for `n` entries.
+ */
+void tess_fs_trim_release(const struct tess_fs *f, const struct tess_trim_span *spans, uint32_t n);
 
 /**
  * One past the largest inode number of the file system.

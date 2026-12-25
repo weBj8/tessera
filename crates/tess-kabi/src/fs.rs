@@ -3114,7 +3114,13 @@ const _: () = assert!(TESS_REPAIR_ALL == tess_proto::ctl::REPAIR_ALL);
 pub const TESS_JOB_REPAIR: u32 = 4;
 /// Give every metadata block the metadata copies (§12).
 pub const TESS_JOB_REPLICATE_META: u32 = 5;
-const _: () = assert!(TESS_JOB_REPLICATE_META == tess_proto::ctl::job_kind::REPLICATE_META as u32);
+/// Reclaim free 64 KiB blocks via `NsdDiscard` across allocation regions
+/// (`tess fs trim`, §18.2).
+pub const TESS_JOB_TRIM: u32 = 7;
+const _: () = assert!(
+    TESS_JOB_REPLICATE_META == tess_proto::ctl::job_kind::REPLICATE_META as u32
+        && TESS_JOB_TRIM == tess_proto::ctl::job_kind::TRIM as u32
+);
 const _: () = assert!(
     TESS_JOB_REPLICATE == tess_proto::ctl::job_kind::REPLICATE as u32
         && TESS_JOB_REPAIR == tess_proto::ctl::job_kind::REPAIR as u32
@@ -3924,6 +3930,146 @@ pub unsafe extern "C" fn tess_block_bad_crc(buf: *const u8, len: usize) -> bool 
         return false;
     };
     tess_format::crc::crc32c_skip(b, tess_format::block::BlockHeader::CRC_OFFSET) != h.crc32c
+}
+
+/// One contiguous free-block span returned by [`tess_fs_trim_next`] (§18.2).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy)]
+pub struct tess_trim_span {
+    pub disk: u32,
+    pub start_block: u64,
+    pub n_blocks: u64,
+    pub byte_off: u64,
+    pub byte_len: u64,
+}
+
+/// Number of `(pool, region)` units covered by a `TESS_JOB_TRIM` job (§18.2).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_trim_units(f: *const tess_fs, arg: u32) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { fs_ref(f) }
+        .and_then(|f| f.fs.as_ref())
+        .map_or(0, |x| x.trim_units(arg))
+}
+
+/// Map a 0-based `TESS_JOB_TRIM` unit index to `(pool, region)` (§18.2).
+/// Returns 1 if `unit` is in range, 0 otherwise.
+///
+/// # Safety
+/// `f` must be live; outputs writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_trim_unit_target(
+    f: *const tess_fs,
+    arg: u32,
+    unit: u64,
+    pool_out: *mut u16,
+    region_out: *mut u32,
+) -> u8 {
+    // SAFETY: caller contract.
+    let Some((pool, region)) = unsafe { fs_ref(f) }
+        .and_then(|f| f.fs.as_ref())
+        .and_then(|x| x.trim_unit_target(arg, unit))
+    else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        put(pool_out, pool);
+        put(region_out, region);
+    }
+    1
+}
+
+/// Gather up to `cap` contiguous free-block spans (at most `max_blocks`
+/// 64 KiB blocks total) in `(pool, region)` starting at `(disk_pos, from_block)`
+/// and mark them busy against local allocations until [`tess_fs_trim_release`]
+/// (§18.2).
+///
+/// # Safety
+/// `f` must be live (exclusive mount lock); `out` writable for `cap` entries;
+/// scalar outputs writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tess_fs_trim_next(
+    f: *mut tess_fs,
+    pool: u16,
+    region: u32,
+    disk_pos: u32,
+    from_block: u64,
+    out: *mut tess_trim_span,
+    cap: u32,
+    max_blocks: u64,
+    n_out: *mut u32,
+    next_disk: *mut u32,
+    next_block: *mut u64,
+    more: *mut u8,
+) -> i32 {
+    if out.is_null() || cap == 0 || max_blocks == 0 {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) else {
+        return TESS_EINVAL;
+    };
+    match x.trim_next(pool, region, disk_pos, from_block, cap as usize, max_blocks) {
+        Ok((spans, nd, nb, m)) => {
+            let n = spans.len().min(cap as usize);
+            // SAFETY: caller buffer holds `cap` entries.
+            unsafe {
+                for (i, s) in spans.iter().take(n).enumerate() {
+                    out.add(i).write(tess_trim_span {
+                        disk: s.disk,
+                        start_block: s.start_block,
+                        n_blocks: s.n_blocks,
+                        byte_off: s.byte_off,
+                        byte_len: s.byte_len,
+                    });
+                }
+                put(n_out, n as u32);
+                put(next_disk, nd);
+                put(next_block, nb);
+                put(more, u8::from(m));
+            }
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Release trim spans previously reserved by [`tess_fs_trim_next`] (§18.2).
+///
+/// # Safety
+/// `f` must be live; `spans` readable for `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_trim_release(
+    f: *const tess_fs,
+    spans: *const tess_trim_span,
+    n: u32,
+) {
+    if spans.is_null() || n == 0 {
+        return;
+    }
+    // SAFETY: caller contract.
+    let Some(x) = unsafe { fs_ref(f) }.and_then(|f| f.fs.as_ref()) else {
+        return;
+    };
+    // SAFETY: caller contract.
+    let raw = unsafe { core::slice::from_raw_parts(spans, n as usize) };
+    let converted: Vec<tess_core::fs::TrimSpan> = raw
+        .iter()
+        .map(|s| tess_core::fs::TrimSpan {
+            disk: s.disk,
+            start_block: s.start_block,
+            n_blocks: s.n_blocks,
+            byte_off: s.byte_off,
+            byte_len: s.byte_len,
+        })
+        .collect();
+    x.trim_release(&converted);
 }
 
 /// One past the largest inode number of the file system.
@@ -8001,7 +8147,8 @@ pub unsafe extern "C" fn tess_job_step_parse(
         || name.is_null()
         || q.is_null()
         || (move_sel(u32::from(r.kind), r.arg).is_none()
-            && u32::from(r.kind) != TESS_JOB_REPLICATE_META)
+            && u32::from(r.kind) != TESS_JOB_REPLICATE_META
+            && u32::from(r.kind) != TESS_JOB_TRIM)
     {
         return TESS_EINVAL;
     }

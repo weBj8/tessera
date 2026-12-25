@@ -238,6 +238,7 @@ void tess_lock_report(struct tess_sb *s, const char *why)
 
 
 #define TESS_NSD_MAX (1 << 20)
+#define TESS_DISCARD_MAX (16 << 20)
 
 static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
 {
@@ -518,6 +519,116 @@ int tess_bdev_rw(struct block_device *bdev, u64 off, void *buf, size_t len,
 		p += done;
 		off += done;
 		len -= done;
+	}
+	return 0;
+}
+
+/*
+ * Discard (UNMAP/TRIM) `len` bytes starting at `off` on a local block device.
+ * Devices without discard support are treated as a no-op (§13.5, §18.2).
+ */
+int tess_bdev_discard(struct block_device *bdev, u64 off, u64 len)
+{
+	u64 nr;
+	int err;
+
+	if (!len || ((off | len) & (SECTOR_SIZE - 1)))
+		return -EINVAL;
+	nr = bdev_nr_bytes(bdev);
+	if (off > nr || len > nr - off)
+		return -EINVAL;
+	if (!bdev_max_discard_sectors(bdev))
+		return 0;
+	err = blkdev_issue_discard(bdev, off >> SECTOR_SHIFT,
+				   len >> SECTOR_SHIFT, GFP_NOIO);
+	return err == -EOPNOTSUPP ? 0 : err;
+}
+
+static int nsd_discard(struct tess_sb *s, struct tess_member *m, u64 off,
+		       u64 len)
+{
+	if (!tess_write_enter(s))
+		return -EIO;
+	while (len) {
+		size_t n = min_t(u64, len, TESS_DISCARD_MAX);
+		unsigned long until =
+			jiffies + msecs_to_jiffies(TESS_MEMBER_RETRY_MS);
+		int err;
+
+		for (;;) {
+			u64 expels = (u64)atomic64_read(&tm.expels);
+			u64 unsure = 0;
+
+			if (io_stopped(s, true)) {
+				tess_write_exit(s);
+				return -EIO;
+			}
+			if (member_state(s, m) != TESS_DISK_UP) {
+				tess_write_exit(s);
+				return 0;
+			}
+			err = tess_nsd_discard_once(m->server, m->nsd_id, off,
+						    n, &unsure);
+			if (unsure &&
+			    nsd_settle_or_defer(s, m, unsure, expels)) {
+				tess_write_exit(s);
+				return err;
+			}
+			if (!nsd_transient(err) || time_after(jiffies, until) ||
+			    member_state(s, m) != TESS_DISK_UP)
+				break;
+			msleep(100);
+		}
+		if (err) {
+			tess_write_exit(s);
+			return member_state(s, m) != TESS_DISK_UP ? 0 : err;
+		}
+		off += n;
+		len -= n;
+	}
+	tess_write_exit(s);
+	return 0;
+}
+
+/*
+ * Discard `len` bytes at `off` on disk `disk` (1-based) of mount `s` (§18.2).
+ * Only `Up` opened members are discarded; down or removed disks are skipped.
+ */
+int tess_disk_discard(struct tess_sb *s, u32 disk, u64 off, u64 len)
+{
+	struct tess_disk *d;
+	u32 i;
+	int err = 0;
+
+	if (!disk || disk > smp_load_acquire(&s->n_disks))
+		return -EINVAL;
+	d = &s->disks[disk - 1];
+	for (i = 0; i < smp_load_acquire(&d->n); i++) {
+		struct tess_member *m = &d->m[i];
+
+		if (member_state(s, m) != TESS_DISK_UP ||
+		    !READ_ONCE(m->opened))
+			continue;
+		if (m->bdev_file) {
+			for (;;) {
+				if (io_stopped(s, true))
+					return -EIO;
+				if (tess_local_io_enter()) {
+					err = tess_bdev_discard(
+						file_bdev(m->bdev_file), off,
+						len);
+					tess_local_io_exit();
+					break;
+				}
+				err = tess_lease_wait();
+				if (err)
+					return err;
+			}
+		} else {
+			err = nsd_discard(s, m, off, len);
+		}
+		if (err)
+			return err;
 	}
 	return 0;
 }

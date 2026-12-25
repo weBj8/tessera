@@ -31,6 +31,19 @@ pub const RESERVE_BLOCKS: u64 = 64;
 /// top-up from the allocation manager (§10.6, §10.7).
 pub const DIRTY_BUDGET_CHUNK: u64 = 256;
 
+/// A contiguous run of wholly free 64 KiB blocks on one disk ready to be
+/// discarded (`NsdDiscard`, §18.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimSpan {
+    pub disk: u32,
+    pub start_block: u64,
+    pub n_blocks: u64,
+    /// Absolute byte offset on the NSD (`d.data_start + start_block * block_size`).
+    pub byte_off: u64,
+    /// Byte length (`n_blocks * block_size`).
+    pub byte_len: u64,
+}
+
 /// What [`Ctx::count_free`] counted.
 #[derive(Debug, Default)]
 pub struct Counted {
@@ -88,6 +101,9 @@ pub struct AllocGlobal {
     pub quarantine: BTreeMap<(u32, u64), (u32, u32)>,
     /// Subblock spans freed by a commit whose I/O runs on (`sync_begin`).
     pub committing: BTreeMap<(u32, u64), (u32, u32)>,
+    /// `(disk, start_block, end_block)` spans currently undergoing discard I/O
+    /// outside `meta_rwsem` (§18.2); blocked from local allocation until done.
+    pub trim_busy: Vec<(u32, u64, u64)>,
     /// Per-disk local free block count (mount count plus committed changes).
     pub disk_free: BTreeMap<u32, u64>,
     /// Set when a non-freeing data allocation hits `FsError::NoSpace` (§17.3).
@@ -132,6 +148,8 @@ pub struct AllocState<L: LockBackend = CellLock> {
     free_blocks: AtomicU64,
     /// Fast count of quarantined + committing entries (0 skips lock on hot allocs).
     quarantine_count: AtomicUsize,
+    /// Fast count of active trim-busy spans (0 skips lock on hot allocs).
+    trim_busy_count: AtomicUsize,
     /// Fast count of down disks (0 skips lock on hot allocs).
     down_count: AtomicUsize,
     /// Fast count of `pending_excl_seeds` (0 skips lock on exclusive runs).
@@ -160,6 +178,7 @@ impl<L: LockBackend> Default for AllocState<L> {
             n_nodes: 0,
             free_blocks: AtomicU64::new(0),
             quarantine_count: AtomicUsize::new(0),
+            trim_busy_count: AtomicUsize::new(0),
             down_count: AtomicUsize::new(0),
             pending_excl_seed_count: AtomicUsize::new(0),
             alloc_rotor: AtomicUsize::new(0),
@@ -1070,25 +1089,76 @@ impl<L: LockBackend> AllocState<L> {
     }
 
     /// Quarantined subblock mask of `(disk, block)` (`0`: none quarantined).
+    /// Also returns `u32::MAX` while `(disk, block)` is in an active trim span.
     #[inline]
     pub fn quarantine_mask(&self, disk: u32, block: u64) -> u32 {
-        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+        let qn = self.quarantine_count.load(Ordering::Acquire);
+        let tn = self.trim_busy_count.load(Ordering::Acquire);
+        if qn == 0 && tn == 0 {
             return 0;
         }
         let g = self.global.lock();
+        if tn != 0
+            && g.trim_busy
+                .iter()
+                .any(|&(d, s, e)| d == disk && block >= s && block < e)
+        {
+            return u32::MAX;
+        }
+        if qn == 0 {
+            return 0;
+        }
         let q = g.quarantine.get(&(disk, block)).map_or(0, |x| x.0);
         let c = g.committing.get(&(disk, block)).map_or(0, |x| x.0);
         q | c
     }
 
-    /// Whether `(disk, block)` has any quarantined or committing entry.
+    /// Whether `(disk, block)` has any quarantined, committing, or active trim entry.
     #[inline]
     pub fn is_quarantined(&self, disk: u32, block: u64) -> bool {
-        if self.quarantine_count.load(Ordering::Acquire) == 0 {
+        let qn = self.quarantine_count.load(Ordering::Acquire);
+        let tn = self.trim_busy_count.load(Ordering::Acquire);
+        if qn == 0 && tn == 0 {
             return false;
         }
         let g = self.global.lock();
-        g.quarantine.contains_key(&(disk, block)) || g.committing.contains_key(&(disk, block))
+        if tn != 0
+            && g.trim_busy
+                .iter()
+                .any(|&(d, s, e)| d == disk && block >= s && block < e)
+        {
+            return true;
+        }
+        qn != 0
+            && (g.quarantine.contains_key(&(disk, block))
+                || g.committing.contains_key(&(disk, block)))
+    }
+
+    /// Mark `(disk, start_block, end_block)` spans as actively being discarded
+    /// so local allocations skip them until [`Self::trim_busy_remove`] (§18.2).
+    pub fn trim_busy_add(&self, spans: &[(u32, u64, u64)]) {
+        if spans.is_empty() {
+            return;
+        }
+        let mut g = self.global.lock();
+        g.trim_busy.extend_from_slice(spans);
+        self.trim_busy_count
+            .store(g.trim_busy.len(), Ordering::Release);
+    }
+
+    /// Release spans previously passed to [`Self::trim_busy_add`].
+    pub fn trim_busy_remove(&self, spans: &[(u32, u64, u64)]) {
+        if spans.is_empty() {
+            return;
+        }
+        let mut g = self.global.lock();
+        for span in spans {
+            if let Some(pos) = g.trim_busy.iter().position(|x| x == span) {
+                g.trim_busy.swap_remove(pos);
+            }
+        }
+        self.trim_busy_count
+            .store(g.trim_busy.len(), Ordering::Release);
     }
 
     /// Whether any freed block or subblock awaits commit durability (§8.6).
@@ -2710,6 +2780,182 @@ impl<L: LockBackend> Ctx<'_, L> {
             return Err(FsError::Need);
         }
         Ok(c)
+    }
+
+    /// Scan `(pool, region)` starting at `(disk_pos, from_block)` for up to
+    /// `max_spans` contiguous spans (at most `max_blocks` 64 KiB blocks total)
+    /// of wholly free, unquarantined blocks on `Ready` and `Up` disks (§18.2).
+    ///
+    /// Returned spans are registered in [`AllocState::trim_busy`] so local
+    /// allocations skip them until the caller releases them after discard I/O.
+    /// Returns `(spans, next_disk_pos, next_block, more)`.
+    pub fn trim_next(
+        &mut self,
+        pool: u16,
+        region: u32,
+        disk_pos: u32,
+        from_block: u64,
+        max_spans: usize,
+        max_blocks: u64,
+    ) -> Result<(Vec<TrimSpan>, u32, u64, bool), FsError> {
+        if max_spans == 0 || max_blocks == 0 {
+            return Err(FsError::Inval);
+        }
+        self.need(
+            tess_proto::types::TokenKey::AllocRegion { pool, region },
+            tess_proto::types::Mode::Xw,
+        )?;
+        let down = self.alloc.down_snapshot();
+        let disks: Vec<u32> = self
+            .geo
+            .disks
+            .iter()
+            .filter(|d| {
+                d.pool == pool
+                    && d.status == tess_format::desc::DiskStatus::Ready
+                    && !down.contains(&d.index)
+            })
+            .map(|d| d.index)
+            .collect();
+        let bs = self.geo.block_size();
+        let bs64 = bs as u64;
+        let cap = self.geo.seg_capacity();
+        let mut out: Vec<TrimSpan> = Vec::new();
+        let mut total_blocks = 0u64;
+        let mut di = disk_pos as usize;
+        let mut cur_blk = from_block;
+
+        while di < disks.len() {
+            let Some(&disk) = disks.get(di) else {
+                break;
+            };
+            let d = *self.geo.disk(disk)?;
+            let (first, end) = self.geo.region_blocks(&d, region);
+            let mut blk = if di == disk_pos as usize {
+                cur_blk.max(first)
+            } else {
+                first
+            };
+            while blk < end {
+                let k = (blk - first) / cap;
+                let seg_first = first + k * cap;
+                let (a, exp) = match self.segment(region, disk, k) {
+                    Ok(pair) => pair,
+                    Err(FsError::Need) if !out.is_empty() => {
+                        let busy: Vec<(u32, u64, u64)> = out
+                            .iter()
+                            .map(|s| (s.disk, s.start_block, s.start_block + s.n_blocks))
+                            .collect();
+                        self.alloc.trim_busy_add(&busy);
+                        return Ok((out, di as u32, blk, true));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let loc = self.unit(&a)?;
+                self.lock(self.block_key(&exp), tess_proto::types::Mode::Ro, loc)?;
+                let ver_res = self.verify(loc, &exp);
+                if let Err(e) = ver_res {
+                    if e == FsError::Need && !out.is_empty() {
+                        let busy: Vec<(u32, u64, u64)> = out
+                            .iter()
+                            .map(|s| (s.disk, s.start_block, s.start_block + s.n_blocks))
+                            .collect();
+                        self.alloc.trim_busy_add(&busy);
+                        return Ok((out, di as u32, blk, true));
+                    }
+                    return Err(e);
+                }
+                let alloc_ref = self.alloc;
+                let raw = match self.tx.read_in(self.cache, self.op.as_deref_mut(), loc, bs) {
+                    Ok(raw) => raw,
+                    Err(FsError::Need) if !out.is_empty() => {
+                        let busy: Vec<(u32, u64, u64)> = out
+                            .iter()
+                            .map(|s| (s.disk, s.start_block, s.start_block + s.n_blocks))
+                            .collect();
+                        alloc_ref.trim_busy_add(&busy);
+                        return Ok((out, di as u32, blk, true));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let pl = raw
+                    .get(tess_format::block::payload_range(bs)?)
+                    .ok_or(FsError::Corrupt)?;
+                let seg = SegmentRef::new(pl)?;
+                let seg_n = u64::from(seg.info().n_blocks);
+                let seg_end = (seg_first + seg_n).min(end);
+                if seg.free_full() == 0 {
+                    blk = seg_end;
+                    continue;
+                }
+                let mut rel = blk - seg_first;
+                let rel_end = seg_end - seg_first;
+                while rel < rel_end {
+                    let abs_b = seg_first + rel;
+                    let wholly_free = seg
+                        .block_bits(rel as u32)
+                        .is_some_and(|bits| bits.iter().all(|&x| x == 0))
+                        && !alloc_ref.is_quarantined(disk, abs_b);
+                    if !wholly_free {
+                        rel += 1;
+                        continue;
+                    }
+                    let mut run_len = 1u64;
+                    let room = max_blocks.saturating_sub(total_blocks);
+                    while rel + run_len < rel_end && run_len < room {
+                        let nb = seg_first + rel + run_len;
+                        let ok = seg
+                            .block_bits((rel + run_len) as u32)
+                            .is_some_and(|bits| bits.iter().all(|&x| x == 0))
+                            && !alloc_ref.is_quarantined(disk, nb);
+                        if !ok {
+                            break;
+                        }
+                        run_len += 1;
+                    }
+                    if let Some(last) = out.last_mut()
+                        && last.disk == disk
+                        && last.start_block + last.n_blocks == abs_b
+                    {
+                        last.n_blocks += run_len;
+                        last.byte_len += run_len * bs64;
+                    } else {
+                        let byte_off = d
+                            .data_start
+                            .checked_add(abs_b.checked_mul(bs64).ok_or(FsError::Corrupt)?)
+                            .ok_or(FsError::Corrupt)?;
+                        let byte_len = run_len.checked_mul(bs64).ok_or(FsError::Corrupt)?;
+                        out.push(TrimSpan {
+                            disk,
+                            start_block: abs_b,
+                            n_blocks: run_len,
+                            byte_off,
+                            byte_len,
+                        });
+                    }
+                    total_blocks += run_len;
+                    rel += run_len;
+                    if total_blocks >= max_blocks || out.len() >= max_spans {
+                        let next_b = seg_first + rel;
+                        let busy: Vec<(u32, u64, u64)> = out
+                            .iter()
+                            .map(|s| (s.disk, s.start_block, s.start_block + s.n_blocks))
+                            .collect();
+                        alloc_ref.trim_busy_add(&busy);
+                        return Ok((out, di as u32, next_b, true));
+                    }
+                }
+                blk = seg_end;
+            }
+            di += 1;
+            cur_blk = 0;
+        }
+        let busy: Vec<(u32, u64, u64)> = out
+            .iter()
+            .map(|s| (s.disk, s.start_block, s.start_block + s.n_blocks))
+            .collect();
+        self.alloc.trim_busy_add(&busy);
+        Ok((out, disks.len() as u32, 0, false))
     }
 
     /// Physical blocks of `(region, disk)` marked used in the alloc map,

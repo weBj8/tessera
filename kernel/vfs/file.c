@@ -5215,6 +5215,96 @@ static u64 job_fetch_ahead(struct tess_sb *s, struct tess_job_ahead *a,
 	return next;
 }
 
+#define TESS_TRIM_BATCH 64
+#define TESS_TRIM_MAX_BLOCKS 256	/* 16 MiB per region-pin batch (§18.2) */
+
+/*
+ * One chunk of a cluster space reclamation job (`TESS_JOB_TRIM`, §18.2):
+ * `q->from_ino..q->to_ino` names 0-based `(pool, region)` units; `*regions`
+ * counts regions scanned and `*trimmed` counts 64 KiB blocks discarded.
+ */
+static int tess_job_trim(struct tess_sb *s, const struct tess_job_req *q,
+			 u64 *regions, u64 *trimmed)
+{
+	struct tess_trim_span *spans =
+		kmalloc_array(TESS_TRIM_BATCH, sizeof(*spans), GFP_KERNEL);
+	u64 unit;
+	int err = 0;
+
+	if (!spans)
+		return -ENOMEM;
+	for (unit = q->from_ino; !err && unit < q->to_ino; unit++) {
+		u16 pool = 0;
+		u32 region = 0, disk_pos = 0;
+		u64 from_blk = 0, key_ino;
+		u8 valid = 0, more = 1;
+
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+		err = tess_meta_begin(s, TESS_MODE_RO);
+		if (err)
+			break;
+		valid = tess_fs_trim_unit_target(s->fs, q->arg, unit, &pool,
+						 &region);
+		tess_meta_end(s);
+		if (!valid)
+			break;
+		key_ino = ((u64)pool << 32) | region;
+		while (!err && more) {
+			u32 n = 0, i;
+			u64 start_ns = 0;
+			size_t batch_bytes = 0;
+
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			err = tess_tok_get(s, TESS_KEY_ALLOC, key_ino,
+					   TESS_MODE_XW);
+			if (err)
+				break;
+			err = tess_meta_begin(s, TESS_MODE_RO);
+			if (!err) {
+				err = TESS_RUN(s, tess_fs_trim_next(
+						      s->fs, pool, region,
+						      disk_pos, from_blk,
+						      spans, TESS_TRIM_BATCH,
+						      TESS_TRIM_MAX_BLOCKS, &n,
+						      &disk_pos, &from_blk,
+						      &more));
+				tess_meta_end(s);
+			}
+			if (!err && n) {
+				start_ns = ktime_get_ns();
+				for (i = 0; i < n; i++) {
+					int derr = tess_disk_discard(
+						s, spans[i].disk,
+						spans[i].byte_off,
+						spans[i].byte_len);
+
+					if (derr) {
+						err = derr;
+						break;
+					}
+					batch_bytes += spans[i].byte_len;
+					*trimmed += spans[i].n_blocks;
+				}
+				tess_fs_trim_release(s->fs, spans, n);
+			}
+			tess_tok_put(s, TESS_KEY_ALLOC, key_ino);
+			if (!err && batch_bytes)
+				err = tess_job_throttle(batch_bytes, start_ns);
+			cond_resched();
+		}
+		if (!err)
+			(*regions)++;
+	}
+	kfree(spans);
+	return err;
+}
+
 /*
  * One chunk of a parallel admin job (§18.2): move the data of every
  * allocated inode in from..to (orphans too) as `kind` says.
@@ -5222,13 +5312,20 @@ static u64 job_fetch_ahead(struct tess_sb *s, struct tess_job_ahead *a,
 int tess_job_run(struct tess_sb *s, const struct tess_job_req *q,
 		 u64 *inodes, u64 *moved)
 {
-	u64 *v = kmalloc_array(TESS_JOB_BATCH, sizeof(*v), GFP_KERNEL);
-	struct tess_job_files *files = kzalloc(sizeof(*files), GFP_KERNEL);
-	u32 workers = clamp_t(u32, READ_ONCE(tess_job_workers), 1,
-			      TESS_JOB_WORKERS_MAX);
-	u64 from = q->from_ino;
+	u64 *v;
+	struct tess_job_files *files;
+	u32 workers;
+	u64 from;
 	u32 n, i;
 	int err = 0;
+
+	if (q->kind == TESS_JOB_TRIM)
+		return tess_job_trim(s, q, inodes, moved);
+	v = kmalloc_array(TESS_JOB_BATCH, sizeof(*v), GFP_KERNEL);
+	files = kzalloc(sizeof(*files), GFP_KERNEL);
+	workers = clamp_t(u32, READ_ONCE(tess_job_workers), 1,
+			  TESS_JOB_WORKERS_MAX);
+	from = q->from_ino;
 
 	if (!v || !files) {
 		kfree(v);

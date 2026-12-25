@@ -137,7 +137,8 @@ Set with `tess cluster set`:
 | `auto_policy_secs` | `--auto-policy-secs` | 60 | Watermark check interval for automatic policy migration (§17.3); `0` turns automatic runs off |
 | `auto_nsd_start` | `--auto-nsd-start` | true | Automatically repair and restart NSDs marked `down` due to `node_fail` once their server rejoins (§6.4) |
 | `auto_remount` | `--auto-remount` | true | Automatically lazy-unmount and remount expelled mounts (and mounts withdrawn by a peer revoke-timeout request) after rejoin; mounts that went read-only on local disk I/O errors (`errors=remount-ro`) are preserved (§14.3, §15.5) |
-| `auto_repack_secs` | `--auto-repack-secs` | 0 | Periodic full policy repack interval in seconds on the file system's coordinator (§17.3); `0` turns scheduled repacks off |
+| `auto_repack` | `--auto-repack` | `""` | UTC 5-field cron schedule (or `@hourly`, `@daily`, `@weekly`, `@monthly`; empty disables) for automatic full policy repack jobs on each file system's coordinator (§17.3, §18.2) |
+| `auto_trim` | `--auto-trim` | `""` | UTC 5-field cron schedule (or `@hourly`, `@daily`, `@weekly`, `@monthly`; empty disables) for automatic cluster space reclamation (`trim`, feature level 16+, §18.2) |
 | `file_heat_period_mins` | `--file-heat-period-mins` | 0 | `FILE_HEAT` tracking period in minutes (§17.4, feature level 9); `0` disables tracking |
 | `file_heat_loss_pct` | `--file-heat-loss-pct` | 10 | Percentage of `FILE_HEAT` an unaccessed file loses per tracking period (1 to 99) |
 
@@ -198,14 +199,14 @@ them (§20.4). Raft files and `/etc/tessera/cluster.toml` remain root-only
 
 ### `[[job]]`
 
-Admin jobs (`tess fs restripe|migrate|remove-disk|set-copies`, `tess nsd start`,
+Admin jobs (`tess fs restripe|migrate|remove-disk|set-copies|trim`, `tess nsd start`,
 `tess policy run`) live in the configuration so that any mounting node can pick
 up their chunks: id, file system, kind, state (`running`, `paused`, `done`,
 `failed`, `cancelled`), progress, and which node holds which chunk. At feature
 level 15+, strictly higher-priority jobs (`repair` > `empty-disk` >
-`replicate`/`replicate-meta`/`restripe`/`migrate` > `policy`) preempt lower-priority
+`replicate`/`replicate-meta`/`restripe`/`migrate` > `policy`/`trim`) preempt lower-priority
 running jobs to `paused` and resume them automatically on completion (§18.2).
-The last 32 finished jobs are kept. `tess job list` shows them.
+The last 32 finished jobs are kept. `tess job list` and `tess job show` show them.
 
 ### `[[op]]`
 

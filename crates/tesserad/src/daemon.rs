@@ -375,7 +375,9 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
     let client = crate::api::Client::new(socket).retry_for(Duration::from_secs(5));
     let mut last_run: std::collections::BTreeMap<String, Instant> =
         std::collections::BTreeMap::new();
-    let mut last_repack: std::collections::BTreeMap<String, Instant> =
+    let mut last_repack_min: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut last_trim_min: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
     let mut last_wake: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     loop {
@@ -391,16 +393,31 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
             (g.me, g.cfg.clone())
         };
         let Some(cfg) = cfg else { continue };
-        if me == 0 || (cfg.params.auto_policy_secs == 0 && cfg.params.auto_repack_secs == 0) {
+        let any_sched = cfg.params.auto_policy_secs > 0
+            || !cfg.params.auto_repack.is_empty()
+            || !cfg.params.auto_trim.is_empty();
+        if me == 0 || !any_sched {
             continue;
         }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let now_min = now_secs / 60;
+        let trim_cron =
+            if cfg.cluster.level >= crate::config::TRIM_LEVEL && !cfg.params.auto_trim.is_empty() {
+                tess_core::cron::CronExpr::parse(&cfg.params.auto_trim).ok()
+            } else {
+                None
+            };
+        let repack_cron = if !cfg.params.auto_repack.is_empty() {
+            tess_core::cron::CronExpr::parse(&cfg.params.auto_repack).ok()
+        } else {
+            None
+        };
         for (fs_name, mount_dir) in mounted_rw_paths() {
             let Some(f) = cfg.filesystems.iter().find(|f| f.name == fs_name) else {
                 continue;
             };
-            if f.policy.trim().is_empty() {
-                continue;
-            }
             if cfg.jobs.iter().any(|j| {
                 j.fs == fs_name
                     && matches!(
@@ -413,22 +430,32 @@ fn auto_policy_loop(w: Watch, socket: std::path::PathBuf) {
             if cfg.policy_coordinator(&fs_name) != Some(me) {
                 continue;
             }
-            if cfg.params.auto_repack_secs > 0 {
-                let repack_interval = Duration::from_secs(cfg.params.auto_repack_secs);
-                let prev = *last_repack
-                    .entry(fs_name.clone())
-                    .or_insert_with(Instant::now);
-                if prev.elapsed() >= repack_interval {
-                    last_repack.insert(fs_name.clone(), Instant::now());
-                    let _ = client.job(JobCmd::Submit {
-                        fs: Bytes(fs_name.clone().into_bytes()),
-                        kind: tess_proto::ctl::job_kind::POLICY,
-                        arg: 0,
-                    });
-                    continue;
-                }
-            } else {
-                last_repack.remove(&fs_name);
+            if let Some(cron) = trim_cron
+                && cron.matches_unix(now_secs)
+                && last_trim_min.get(&fs_name).copied() != Some(now_min)
+            {
+                last_trim_min.insert(fs_name.clone(), now_min);
+                let _ = client.job(JobCmd::Submit {
+                    fs: Bytes(fs_name.clone().into_bytes()),
+                    kind: tess_proto::ctl::job_kind::TRIM,
+                    arg: 0,
+                });
+                continue;
+            }
+            if f.policy.trim().is_empty() {
+                continue;
+            }
+            if let Some(cron) = repack_cron
+                && cron.matches_unix(now_secs)
+                && last_repack_min.get(&fs_name).copied() != Some(now_min)
+            {
+                last_repack_min.insert(fs_name.clone(), now_min);
+                let _ = client.job(JobCmd::Submit {
+                    fs: Bytes(fs_name.clone().into_bytes()),
+                    kind: tess_proto::ctl::job_kind::POLICY,
+                    arg: 0,
+                });
+                continue;
             }
             if cfg.params.auto_policy_secs == 0 {
                 continue;
@@ -2429,7 +2456,10 @@ impl Daemon {
     }
 
     fn params(&self) -> crate::config::Params {
-        self.cfg.as_ref().map(|c| c.params).unwrap_or_default()
+        self.cfg
+            .as_ref()
+            .map(|c| c.params.clone())
+            .unwrap_or_default()
     }
 
     /// Per tick: renew this node's disk lease, and on the leader declare

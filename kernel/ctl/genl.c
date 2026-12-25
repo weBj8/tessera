@@ -242,7 +242,9 @@ static int tess_job_step_cmd(struct sk_buff *skb, struct genl_info *info)
 		return -ENOENT;
 	err = tess_job_run(s, &q, &inodes, &moved);
 	tess_lock(s);
-	max_ino = tess_fs_max_ino(s->fs);
+	max_ino = q.kind == TESS_JOB_TRIM ?
+			  tess_fs_trim_units(s->fs, q.arg) :
+			  tess_fs_max_ino(s->fs);
 	tess_unlock(s);
 	tess_mount_put(s);
 	if (err)

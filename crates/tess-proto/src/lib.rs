@@ -70,7 +70,12 @@ pub const PROTO_VERSION: u8 = 1;
 /// directories (§7.5, §7.8, §18.2, descriptor bit `DIR_INLINE`). Level 14:
 /// physiological logical redo (`UnitPatch`) journal records reducing log
 /// bandwidth on metadata updates (§8.1, §18.4, descriptor bit `LOGICAL_LOG`).
-pub const FEATURE_LEVEL: u32 = 15;
+/// Level 15: separate membership `view_epoch`, per-entry S3 CAS, job priority
+/// preemption, epoch-bound leases, independent `log_copies`, `MoveIntent`,
+/// `DirDedup`, and durable `[[op]]` records (§18.4). Level 16: `Nsd/6`
+/// (`NsdDiscard`), cluster space reclamation jobs (`job_kind::TRIM`), and
+/// cron-scheduled automatic trim (`params.auto_trim`) (§13.5, §18.2, §18.4).
+pub const FEATURE_LEVEL: u32 = 16;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

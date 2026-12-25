@@ -167,6 +167,8 @@ pub const TESS_SERVE_FLUSH: u32 = 3;
 pub const TESS_SERVE_INFO: u32 = 4;
 /// Settle the sender's write whose xid is `off`.
 pub const TESS_SERVE_SETTLE: u32 = 5;
+/// Discard (UNMAP/TRIM) `size` bytes starting at `off` (§13.5, §18.2).
+pub const TESS_SERVE_DISCARD: u32 = 6;
 
 /// Errors returned by entry points (negated errno values).
 pub const TESS_EINVAL: i32 = -22;
@@ -1080,6 +1082,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
                 ServeOp::Flush => TESS_SERVE_FLUSH,
                 ServeOp::Info => TESS_SERVE_INFO,
                 ServeOp::Settle => TESS_SERVE_SETTLE,
+                ServeOp::Discard => TESS_SERVE_DISCARD,
             };
             r.nsd = nsd as u32;
             r.off = off;

@@ -2576,7 +2576,7 @@ tess policy set fstier /tmp/tpol"
 	[ "$(vm "${VMS[1]}" "tess file pool $mt/warm_fast.dat" | awk '{print $3}')" = fast ]
 	[ "$(vm "${VMS[1]}" "tess file pool $mt/hot_slow.dat" | awk '{print $3}')" = fast ]
 
-	log "M6: daemon-routed 'tess policy run <fs>' on FSM + scheduled auto_repack_secs"
+	log "M6: daemon-routed 'tess policy run <fs>' on FSM + cron-scheduled auto_repack"
 	vm "${VMS[0]}" "tess file migrate $mt/warm_fast.dat --pool slow"
 	[ "$(vm "${VMS[1]}" "tess file pool $mt/warm_fast.dat" | awk '{print $3}')" = slow ]
 	vm "$BUILD_VM" "tess fs set-manager fstier ${VMS[2]}"
@@ -2587,7 +2587,7 @@ tess policy set fstier /tmp/tpol"
 
 	vm "${VMS[0]}" "tess file migrate $mt/warm_fast.dat --pool slow"
 	[ "$(vm "${VMS[1]}" "tess file pool $mt/warm_fast.dat" | awk '{print $3}')" = slow ]
-	vm "$BUILD_VM" "tess cluster set --auto-repack-secs 3"
+	vm "$BUILD_VM" "tess cluster set --auto-repack '* * * * *'"
 	local repack_ok=0
 	for _ in $(seq 15); do
 		sleep 1
@@ -2596,8 +2596,8 @@ tess policy set fstier /tmp/tpol"
 			break
 		fi
 	done
-	[ "$repack_ok" = 1 ] || { log "FAIL: auto_repack_secs did not repack warm_fast.dat to fast"; return 1; }
-	vm "$BUILD_VM" "tess cluster set --auto-repack-secs 0"
+	[ "$repack_ok" = 1 ] || { log "FAIL: auto_repack cron did not repack warm_fast.dat to fast"; return 1; }
+	vm "$BUILD_VM" "tess cluster set --auto-repack ''"
 
 	log "Online inode limit expansion (GPFS mmchfs --inode-limit)"
 	vm "${VMS[0]}" "tess fs set-max-inodes fstier 64M"

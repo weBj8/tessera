@@ -346,7 +346,7 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 		u64 xid = TESS_FAST_XID_BIT | c->cookie;
 
 		c->fast_conn = fast_conn;
-		c->xid = write ? xid : 0;
+		c->xid = (write || op == TESS_SERVE_DISCARD) ? xid : 0;
 		call_add(c);
 		err = tess_tcp_send_fast_nsd_req(fast_conn, xid, epoch, op,
 						 nsd_id, off, c, (u32)len, 0);
@@ -421,6 +421,24 @@ int tess_nsd_write_once(u32 server, const u8 nsd_id[16], u64 off, void *buf,
 	*unsure = 0;
 	err = tess_nsd_call_async(&c, server, nsd_id, TESS_SERVE_WRITE, off,
 				  buf, len, NULL, NULL);
+	if (err)
+		return err;
+	err = call_wait(&c);
+	if (err && c.unsure)
+		*unsure = c.xid;
+	return err;
+}
+
+/* A discard; `unsure` gets its xid if its outcome is not known, else 0. */
+int tess_nsd_discard_once(u32 server, const u8 nsd_id[16], u64 off, size_t len,
+			  u64 *unsure)
+{
+	struct tess_call c;
+	int err;
+
+	*unsure = 0;
+	err = tess_nsd_call_async(&c, server, nsd_id, TESS_SERVE_DISCARD, off,
+				  NULL, len, NULL, NULL);
 	if (err)
 		return err;
 	err = call_wait(&c);
@@ -831,14 +849,19 @@ void tess_refused_free(void)
 		}
 }
 
-/* False: a write that is not to start any more. */
+static inline bool serve_mutating(u32 op)
+{
+	return op == TESS_SERVE_WRITE || op == TESS_SERVE_DISCARD;
+}
+
+/* False: a write or discard that is not to start any more. */
 static bool serve_track_begin(struct tess_serve *r)
 {
 	bool ok;
 
 	r->gen = (u64)atomic64_inc_return(&tm.serve_gen);
 	spin_lock(&tm.serve_lock);
-	ok = r->op != TESS_SERVE_WRITE || !refused_find(r->from, r->xid);
+	ok = !serve_mutating(r->op) || !refused_find(r->from, r->xid);
 	if (ok)
 		list_add_tail(&r->active, &tm.active_serves);
 	spin_unlock(&tm.serve_lock);
@@ -852,7 +875,7 @@ static bool write_active(u32 from, u64 xid)
 
 	spin_lock(&tm.serve_lock);
 	list_for_each_entry(s, &tm.active_serves, active)
-		if (s->op == TESS_SERVE_WRITE && s->from == from &&
+		if (serve_mutating(s->op) && s->from == from &&
 		    s->xid == xid) {
 			found = true;
 			break;
@@ -1105,6 +1128,14 @@ static void tess_serve_work(struct work_struct *w)
 		err = blkdev_issue_flush(bdev);
 		tess_local_io_exit();
 		break;
+	case TESS_SERVE_DISCARD:
+		if (!tess_local_io_enter()) {
+			err = -EAGAIN;
+			break;
+		}
+		err = tess_bdev_discard(bdev, r->off, r->size);
+		tess_local_io_exit();
+		break;
 	case TESS_SERVE_INFO:
 		if (r->req_epoch > (u64)atomic64_read(&tm.fenced_epoch)) {
 			err = -ESTALE;
@@ -1207,6 +1238,8 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;
+	else if (r->op == TESS_SERVE_DISCARD)
+		wq = tm.nsd_large_wq;
 	queue_work(wq, &r->work);
 }
 
@@ -1273,6 +1306,8 @@ void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
 		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
 			     tm.nsd_small_wq : tm.nsd_large_wq;
+	else if (r->op == TESS_SERVE_DISCARD)
+		wq = tm.nsd_large_wq;
 	queue_work(wq, &r->work);
 }
 

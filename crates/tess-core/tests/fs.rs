@@ -10061,3 +10061,155 @@ fn has_snaps_tracks_snapshots_and_barrier_reload() {
 
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+#[test]
+fn trim_scans_free_blocks_respects_quarantine_and_blocks_local_alloc() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size();
+
+    // 1 pool (system) * n_regions units when arg == 0, and same when arg == 1.
+    let units = fs.trim_units(0);
+    assert!(units > 0);
+    assert_eq!(fs.trim_units(1), units);
+    assert_eq!(fs.trim_units(99), 0);
+
+    // Create a file, allocate 4 whole blocks, write them, commit, then punch/truncate.
+    let f = create(&mut fs, &mut d, ROOT, "trim.bin", mode::S_IFREG | 0o644).unwrap();
+    let mut freed_locs = Vec::new();
+    for blk in 0..4u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(f, blk, true))
+            .unwrap()
+            .unwrap();
+        d.put(loc, &vec![0xCD; bs as usize]);
+        freed_locs.push((
+            loc.disk,
+            (loc.off - d.labels[loc.disk as usize - 1].data_start) / bs,
+        ));
+    }
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(4 * bs),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+
+    // Truncate to 0 WITHOUT committing yet: freed blocks are quarantined and MUST be skipped by trim.
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(0),
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+
+    let mut seen_while_quarantined = std::collections::BTreeSet::new();
+    for u in 0..units {
+        let (pool, region) = fs.trim_unit_target(0, u).unwrap();
+        let mut disk_pos = 0u32;
+        let mut from_blk = 0u64;
+        loop {
+            let (spans, nd, nb, more) = drive(&mut fs, &mut d, |x| {
+                x.trim_next(pool, region, disk_pos, from_blk, 32, 64)
+            })
+            .unwrap();
+            for s in &spans {
+                assert_eq!(s.byte_len, s.n_blocks * bs);
+                assert_eq!(
+                    s.byte_off,
+                    d.labels[s.disk as usize - 1].data_start + s.start_block * bs
+                );
+                for b in s.start_block..s.start_block + s.n_blocks {
+                    seen_while_quarantined.insert((s.disk, b));
+                }
+            }
+            fs.trim_release(&spans);
+            disk_pos = nd;
+            from_blk = nb;
+            if !more {
+                break;
+            }
+        }
+    }
+    for loc in &freed_locs {
+        assert!(
+            !seen_while_quarantined.contains(loc),
+            "quarantined block {loc:?} must not be returned by trim_next before commit"
+        );
+    }
+
+    // Commit so freed blocks leave quarantine; now trim_next MUST find them.
+    sync(&mut fs, &mut d);
+    let mut seen_after_commit = std::collections::BTreeSet::new();
+    let mut held_spans = Vec::new();
+    for u in 0..units {
+        let (pool, region) = fs.trim_unit_target(0, u).unwrap();
+        let mut disk_pos = 0u32;
+        let mut from_blk = 0u64;
+        loop {
+            let (spans, nd, nb, more) = drive(&mut fs, &mut d, |x| {
+                x.trim_next(pool, region, disk_pos, from_blk, 32, 64)
+            })
+            .unwrap();
+            for s in &spans {
+                for b in s.start_block..s.start_block + s.n_blocks {
+                    seen_after_commit.insert((s.disk, b));
+                }
+            }
+            if held_spans.is_empty() && !spans.is_empty() {
+                // Keep the first batch reserved in trim_busy to verify local allocation skips it.
+                held_spans = spans;
+            } else {
+                fs.trim_release(&spans);
+            }
+            disk_pos = nd;
+            from_blk = nb;
+            if !more {
+                break;
+            }
+        }
+    }
+    for loc in &freed_locs {
+        assert!(
+            seen_after_commit.contains(loc),
+            "committed freed block {loc:?} must be discovered by trim_next"
+        );
+    }
+
+    // While `held_spans` are busy in trim, local allocations MUST NOT land in them.
+    assert!(!held_spans.is_empty());
+    for blk in 0..8u64 {
+        let (loc, _) = drive(&mut fs, &mut d, |x| x.map(f, blk, true))
+            .unwrap()
+            .unwrap();
+        let alloc_blk = (loc.off - d.labels[loc.disk as usize - 1].data_start) / bs;
+        for s in &held_spans {
+            assert!(
+                !(loc.disk == s.disk
+                    && alloc_blk >= s.start_block
+                    && alloc_blk < s.start_block + s.n_blocks),
+                "allocated block ({}, {}) overlapped active trim span {s:?}",
+                loc.disk,
+                alloc_blk
+            );
+        }
+    }
+    fs.trim_release(&held_spans);
+    sync(&mut fs, &mut d);
+
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

@@ -475,7 +475,7 @@ fn op_table_is_consistent() {
         assert!(seen.insert((svc, code)), "duplicate code for {op:?}");
         assert_eq!(Op::from_code(svc, code).unwrap(), *op);
     }
-    assert_eq!(Op::ALL.len(), 20);
+    assert_eq!(Op::ALL.len(), 21);
     assert!(!Op::Goodbye.has_reply() && Op::TokAcquire.has_reply());
     assert_eq!(Op::from_code(Svc::Tok, 2), Err(WireError::UnknownOp)); // TokGrant is the reply of 1
 }
@@ -688,6 +688,45 @@ fn split_frame_matches_contiguous_wire_bytes() {
         assert_eq!(
             frame::parse_head(&bad[..sp_s.head_len]),
             Err(WireError::BadCrc)
+        );
+    }
+}
+
+#[test]
+fn nsd_discard_roundtrip_and_invariants() {
+    let ok = Body::NsdDiscard(NsdDiscard {
+        nsd_id: [0x5a; 16],
+        sector: 2048,
+        nsect: 32768,
+    });
+    let bytes = ok.encode().unwrap();
+    let (dec, rest) = Body::decode_for(Op::NsdDiscard, Kind::Request, TessErr::Ok, &bytes).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(dec, ok);
+
+    let rep = Body::NsdDiscardReply(Empty {});
+    let rbytes = rep.encode().unwrap();
+    let (rdec, rrest) =
+        Body::decode_for(Op::NsdDiscard, Kind::Reply, TessErr::Ok, &rbytes).unwrap();
+    assert!(rrest.is_empty());
+    assert_eq!(rdec, rep);
+
+    for bad in [
+        NsdDiscard {
+            nsd_id: [1; 16],
+            sector: 0,
+            nsect: 0,
+        },
+        NsdDiscard {
+            nsd_id: [1; 16],
+            sector: u64::MAX,
+            nsect: 1,
+        },
+    ] {
+        let raw = bad.to_vec().unwrap();
+        assert_eq!(
+            Body::decode_for(Op::NsdDiscard, Kind::Request, TessErr::Ok, &raw),
+            Err(WireError::Invalid)
         );
     }
 }

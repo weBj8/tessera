@@ -122,6 +122,7 @@ pub unsafe extern "C" fn tess_node_serve_reply(
         crate::TESS_SERVE_WRITE => tess_core::svc::ServeOp::Write,
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
         crate::TESS_SERVE_SETTLE => tess_core::svc::ServeOp::Settle,
+        crate::TESS_SERVE_DISCARD => tess_core::svc::ServeOp::Discard,
         _ => tess_core::svc::ServeOp::Info,
     };
     let st = if status == 0 {
@@ -271,6 +272,13 @@ pub unsafe extern "C" fn tess_node_nsd_call(
         crate::TESS_SERVE_FLUSH => n.svc.nsd_flush(cookie, server, id),
         crate::TESS_SERVE_INFO => n.svc.nsd_info(cookie, server, id),
         crate::TESS_SERVE_SETTLE => n.svc.nsd_settle(cookie, server, id, off),
+        crate::TESS_SERVE_DISCARD => {
+            let sent = n.svc.nsd_discard(cookie, server, id, off, l32);
+            if !xid.is_null() {
+                // SAFETY: caller contract.
+                unsafe { *xid = sent };
+            }
+        }
         _ => return TESS_EINVAL,
     }
     0
@@ -1114,6 +1122,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_req(
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
         crate::TESS_SERVE_INFO => tess_core::svc::ServeOp::Info,
         crate::TESS_SERVE_SETTLE => tess_core::svc::ServeOp::Settle,
+        crate::TESS_SERVE_DISCARD => tess_core::svc::ServeOp::Discard,
         _ => return TESS_EINVAL,
     };
     let Ok((code, body)) = tess_core::svc::encode_nsd_fast_req(op, nsd, off, len, crc) else {
@@ -1201,6 +1210,7 @@ pub unsafe extern "C" fn tess_tx_cipher_build_nsd_reply(
         crate::TESS_SERVE_FLUSH => tess_core::svc::ServeOp::Flush,
         crate::TESS_SERVE_INFO => tess_core::svc::ServeOp::Info,
         crate::TESS_SERVE_SETTLE => tess_core::svc::ServeOp::Settle,
+        crate::TESS_SERVE_DISCARD => tess_core::svc::ServeOp::Discard,
         _ => return TESS_EINVAL,
     };
     let st = if status == 0 {
@@ -1613,6 +1623,7 @@ pub unsafe extern "C" fn tess_nsd_decode_fast_req(
                 tess_core::svc::ServeOp::Flush => crate::TESS_SERVE_FLUSH,
                 tess_core::svc::ServeOp::Info => crate::TESS_SERVE_INFO,
                 tess_core::svc::ServeOp::Settle => crate::TESS_SERVE_SETTLE,
+                tess_core::svc::ServeOp::Discard => crate::TESS_SERVE_DISCARD,
             };
             // SAFETY: checked non-null.
             unsafe {

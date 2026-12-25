@@ -164,7 +164,7 @@ pub enum JobState {
 }
 
 /// Priority tier of an admin job kind (§18.2): higher wins preemption.
-/// `repair` > `empty` > `replicate`/`restripe`/`migrate` > `policy`.
+/// `repair` > `empty` > `replicate`/`restripe`/`migrate` > `policy`/`trim`.
 pub fn job_priority(kind: u8) -> u8 {
     use tess_proto::ctl::job_kind;
     match kind {
@@ -173,8 +173,22 @@ pub fn job_priority(kind: u8) -> u8 {
         job_kind::REPLICATE | job_kind::REPLICATE_META | job_kind::RESTRIPE | job_kind::MIGRATE => {
             2
         }
-        job_kind::POLICY => 1,
+        job_kind::POLICY | job_kind::TRIM => 1,
         _ => 0,
+    }
+}
+
+impl Job {
+    /// Total chunks of this job once its range is known (`max_ino != 0`), or
+    /// `Some(1)` for single-pass `POLICY` jobs (§18.2).
+    pub fn total_chunks(&self) -> Option<u64> {
+        if self.kind == tess_proto::ctl::job_kind::POLICY {
+            Some(1)
+        } else if self.max_ino == 0 || self.chunk == 0 {
+            None
+        } else {
+            Some(self.max_ino.div_ceil(self.chunk))
+        }
     }
 }
 
@@ -190,8 +204,10 @@ pub struct Claim {
     pub incarnation: u32,
 }
 
-/// Inodes per job chunk (§18.2).
+/// Inodes per block-copy job chunk (§18.2).
 pub const JOB_CHUNK: u64 = 16_384;
+/// `(pool, region)` units per `trim` job chunk (§18.2).
+pub const TRIM_CHUNK: u64 = 4;
 /// Finished jobs kept in the configuration.
 const JOBS_KEPT: usize = 32;
 
@@ -202,11 +218,21 @@ impl ClusterConfig {
     /// Start a job; returns its id. At feature level 15+, a strictly higher-priority
     /// job preempts a lower-priority running job on the same file system to `Paused`.
     pub fn job_submit(&mut self, fs: &str, kind: u8, arg: u32) -> Result<u64, ConfigError> {
-        if !self.filesystems.iter().any(|f| f.name == fs) {
+        let Some(f) = self.filesystems.iter().find(|f| f.name == fs) else {
             return Err(invalid(format!("no file system {fs}")));
-        }
-        if kind > tess_proto::ctl::job_kind::POLICY {
+        };
+        if kind > tess_proto::ctl::job_kind::TRIM {
             return Err(invalid("unknown job kind"));
+        }
+        if kind == tess_proto::ctl::job_kind::TRIM {
+            if self.cluster.level < TRIM_LEVEL {
+                return Err(invalid(format!(
+                    "trim needs feature level {TRIM_LEVEL} (tess upgrade commit)"
+                )));
+            }
+            if arg > 0 && f.pool_names().get((arg - 1) as usize).is_none() {
+                return Err(invalid(format!("no pool index {} on {fs}", arg - 1)));
+            }
         }
         let pri = job_priority(kind);
         let preempt = self.cluster.level >= VIEW_EPOCH_LEVEL;
@@ -239,7 +265,11 @@ impl ClusterConfig {
             kind,
             arg,
             state: JobState::Running,
-            chunk: JOB_CHUNK,
+            chunk: if kind == tess_proto::ctl::job_kind::TRIM {
+                TRIM_CHUNK
+            } else {
+                JOB_CHUNK
+            },
             next_ino: 0,
             max_ino: 0,
             claims: Vec::new(),
@@ -541,7 +571,7 @@ impl ClusterConfig {
 }
 
 /// Cluster-wide tunables (§14.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Params {
     /// Disk lease duration (§14.4): a node may issue I/O only within this
@@ -558,9 +588,16 @@ pub struct Params {
     pub peer_timeout_ms: u64,
     /// Automatic watermark policy check interval in seconds (§17.3; 0: off).
     pub auto_policy_secs: u64,
-    /// Periodic full policy repack interval in seconds (§17.3; 0: off).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub auto_repack_secs: u64,
+    /// UTC 5-field cron schedule (or `@hourly`, `@daily`, `@weekly`,
+    /// `@monthly`; empty disables) for automatic full policy repack jobs
+    /// (§17.3, §18.2).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_repack: String,
+    /// UTC 5-field cron schedule (or `@hourly`, `@daily`, `@weekly`,
+    /// `@monthly`; empty disables) for automatic cluster space reclamation
+    /// (`trim`, feature level 16+, §18.2).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_trim: String,
     /// `FILE_HEAT` tracking period in minutes (§17.4; 0: off).
     pub file_heat_period_mins: u32,
     /// Percentage of `FILE_HEAT` lost per unaccessed period (1..=99, §17.4).
@@ -591,7 +628,8 @@ impl Default for Params {
             ping_ms: 1_000,
             peer_timeout_ms: 5_000,
             auto_policy_secs: 60,
-            auto_repack_secs: 0,
+            auto_repack: String::new(),
+            auto_trim: String::new(),
             file_heat_period_mins: 0,
             file_heat_loss_pct: 10,
             auto_nsd_start: true,
@@ -852,6 +890,9 @@ impl FsConfig {
 /// Feature level that splits `cluster.view_epoch` from `cluster.epoch` and
 /// adds per-entry `ConfigCmd::S3` commands (§14.1, §18a.1).
 pub const VIEW_EPOCH_LEVEL: u32 = 15;
+/// Feature level that adds `NsdDiscard`, `job_kind::TRIM`, and cron-scheduled
+/// automatic trim (`params.auto_trim`) (§13.5, §18.2, §18.4).
+pub const TRIM_LEVEL: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1235,6 +1276,19 @@ impl ClusterConfig {
         }
         if p.file_heat_period_mins > 0 && self.cluster.level < 9 {
             return Err(invalid("FILE_HEAT needs feature level 9"));
+        }
+        if !p.auto_repack.is_empty() {
+            tess_core::cron::CronExpr::parse(&p.auto_repack)
+                .map_err(|e| invalid(format!("params.auto_repack: {e}")))?;
+        }
+        if !p.auto_trim.is_empty() {
+            tess_core::cron::CronExpr::parse(&p.auto_trim)
+                .map_err(|e| invalid(format!("params.auto_trim: {e}")))?;
+            if self.cluster.level < TRIM_LEVEL {
+                return Err(invalid(format!(
+                    "params.auto_trim needs feature level {TRIM_LEVEL} (tess upgrade commit)"
+                )));
+            }
         }
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -3067,18 +3121,15 @@ mod tests {
         })
         .unwrap();
 
-        // auto_repack_secs is omitted when 0 and round-trips when non-zero.
+        // auto_repack is omitted when empty and round-trips when set.
         let toml0 = c.to_toml().unwrap();
-        assert!(!toml0.contains("auto_repack_secs"));
-        c.params.auto_repack_secs = 86400;
+        assert!(!toml0.contains("auto_repack"));
+        c.params.auto_repack = "30 20 * * *".into();
         let toml1 = c.to_toml().unwrap();
-        assert!(toml1.contains("auto_repack_secs = 86400"));
+        assert!(toml1.contains("auto_repack = \"30 20 * * *\""));
         assert_eq!(
-            ClusterConfig::parse(&toml1)
-                .unwrap()
-                .params
-                .auto_repack_secs,
-            86400
+            ClusterConfig::parse(&toml1).unwrap().params.auto_repack,
+            "30 20 * * *"
         );
 
         let mounted = vec!["fs0".to_string()];
@@ -3569,5 +3620,79 @@ mod tests {
         assert_eq!(cand.nodes[0].level, 15);
         assert_eq!(cand.nodes[0].mounted, vec!["fs1".to_string()]);
         assert_eq!(cand.filesystems[0].policy_wake, 9);
+    }
+
+    #[test]
+    fn trim_job_and_cron_params() {
+        use tess_proto::ctl::job_kind;
+
+        let mut c = ClusterConfig::new("trimtest", [0x66; 16]);
+        c.add_node(Some(1), "n1", parse_endpoint("10.0.0.1").unwrap(), true)
+            .unwrap();
+        c.add_nsd(NsdConfig {
+            name: "d1".into(),
+            id: "11".repeat(16),
+            server: "n1".into(),
+            device: "/dev/vdb".into(),
+            fg: 1,
+            state: NsdState::Up,
+            down_reason: NsdDownReason::None,
+            full_repair: false,
+        })
+        .unwrap();
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: "22".repeat(16),
+            log_slots: 4,
+            token_server: "n1".into(),
+            disks: vec!["d1".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Empty cron strings are omitted from TOML.
+        let toml0 = c.to_toml().unwrap();
+        assert!(!toml0.contains("auto_trim"));
+        assert!(!toml0.contains("auto_repack ="));
+
+        // Invalid cron strings fail validation.
+        c.params.auto_repack = "not a cron".into();
+        assert!(c.validate().is_err());
+        c.params.auto_repack = "30 20 * * *".into();
+        c.params.auto_trim = "0 3 1 * *".into();
+        c.validate().unwrap();
+        let round = ClusterConfig::parse(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(round.params.auto_repack, "30 20 * * *");
+        assert_eq!(round.params.auto_trim, "0 3 1 * *");
+
+        // Feature level < 16 rejects auto_trim and trim job submission.
+        let mut old = c.clone();
+        old.cluster.level = 15;
+        assert!(old.validate().is_err());
+        old.params.auto_trim.clear();
+        old.validate().unwrap();
+        assert!(old.job_submit("fs0", job_kind::TRIM, 0).is_err());
+
+        // Pool arg validation: pool 0 (system) is arg=1; non-existent pool fails.
+        assert!(c.job_submit("fs0", job_kind::TRIM, 99).is_err());
+        let tid = c.job_submit("fs0", job_kind::TRIM, 0).unwrap();
+        assert_eq!(c.jobs[0].chunk, TRIM_CHUNK);
+        assert_eq!(c.jobs[0].total_chunks(), None);
+
+        // Claim first chunk (0..4), complete it reporting 16 total units -> 4 chunks total.
+        let mounted = vec!["fs0".to_string()];
+        let ch0 = c.job_claim(1, &mounted).unwrap();
+        assert_eq!(ch0, (tid, "fs0".into(), job_kind::TRIM, 0, 0, TRIM_CHUNK));
+        c.job_done(tid, 1, 0, 4, 512, 16);
+        assert_eq!(c.jobs[0].total_chunks(), Some(4));
+        assert_eq!(c.jobs[0].chunks_done, 1);
+        assert_eq!(c.jobs[0].moved, 512);
+
+        // Higher-priority restripe preempts trim to Paused; completing restripe resumes trim.
+        let rid = c.job_submit("fs0", job_kind::RESTRIPE, 0).unwrap();
+        assert_eq!(c.jobs[0].state, JobState::Paused);
+        assert_eq!(c.jobs[1].id, rid);
+        assert!(c.job_cancel(rid));
+        assert_eq!(c.jobs[0].state, JobState::Running);
     }
 }

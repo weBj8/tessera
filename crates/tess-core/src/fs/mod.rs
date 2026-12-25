@@ -42,6 +42,7 @@ use tess_format::inode::{self, DiskInode};
 
 use crate::sync::{CellLock, CoreMutex, LockBackend, lock_class};
 
+pub use alloc::TrimSpan;
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use opctx::{DirDedupTag, OpCtx, OpRead};
 pub use ops::{
