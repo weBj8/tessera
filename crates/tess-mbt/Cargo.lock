@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "tess-core"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "tess-format",
  "tess-proto",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "tess-format"
-version = "1.8.1"
+version = "1.8.2"
 
 [[package]]
 name = "tess-mbt"
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "tess-proto"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "tess-format",
  "tess-wire-derive",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "tess-wire-derive"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "proc-macro2",
  "quote",
