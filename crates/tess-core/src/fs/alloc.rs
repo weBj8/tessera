@@ -2883,6 +2883,10 @@ impl<L: LockBackend> Ctx<'_, L> {
                     .ok_or(FsError::Corrupt)?;
                 let seg = SegmentRef::new(pl)?;
                 let seg_n = u64::from(seg.info().n_blocks);
+                if seg_n == 0 {
+                    blk = (seg_first + cap).min(end);
+                    continue;
+                }
                 let seg_end = (seg_first + seg_n).min(end);
                 if seg.free_full() == 0 {
                     blk = seg_end;

@@ -238,7 +238,7 @@ void tess_lock_report(struct tess_sb *s, const char *why)
 
 
 #define TESS_NSD_MAX (1 << 20)
-#define TESS_DISCARD_MAX (16 << 20)
+#define TESS_DISCARD_MAX (256 << 20)
 
 static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
 {

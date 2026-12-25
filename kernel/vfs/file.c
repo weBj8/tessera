@@ -14,6 +14,7 @@
  * revoke writes back and drops those of the bytes it takes, and a grant
  * drops those of bytes newly held.
  */
+#include <linux/delay.h>
 #include <linux/fiemap.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -5450,7 +5451,7 @@ static u64 job_fetch_ahead(struct tess_sb *s, struct tess_job_ahead *a,
 }
 
 #define TESS_TRIM_BATCH 64
-#define TESS_TRIM_MAX_BLOCKS 256	/* 16 MiB per region-pin batch (§18.2) */
+#define TESS_TRIM_MAX_BLOCKS 4096	/* 256 MiB per region-pin batch (§18.2) */
 
 /*
  * One chunk of a cluster space reclamation job (`TESS_JOB_TRIM`, §18.2):
@@ -5488,7 +5489,6 @@ static int tess_job_trim(struct tess_sb *s, const struct tess_job_req *q,
 		key_ino = ((u64)pool << 32) | region;
 		while (!err && more) {
 			u32 n = 0, i;
-			u64 start_ns = 0;
 			size_t batch_bytes = 0;
 
 			if (fatal_signal_pending(current)) {
@@ -5511,7 +5511,6 @@ static int tess_job_trim(struct tess_sb *s, const struct tess_job_req *q,
 				tess_meta_end(s);
 			}
 			if (!err && n) {
-				start_ns = ktime_get_ns();
 				for (i = 0; i < n; i++) {
 					int derr = tess_disk_discard(
 						s, spans[i].disk,
@@ -5528,8 +5527,13 @@ static int tess_job_trim(struct tess_sb *s, const struct tess_job_req *q,
 				tess_fs_trim_release(s->fs, spans, n);
 			}
 			tess_tok_put(s, TESS_KEY_ALLOC, key_ino);
-			if (!err && batch_bytes)
-				err = tess_job_throttle(batch_bytes, start_ns);
+			/*
+			 * NsdDiscard transfers no data bytes, so do not apply
+			 * byte-rate job_mibps sleeps; yield briefly between
+			 * 256 MiB batches when foreground I/O is active (§18.2).
+			 */
+			if (!err && batch_bytes && tess_fg_active())
+				usleep_range(1000, 2000);
 			cond_resched();
 		}
 		if (!err)

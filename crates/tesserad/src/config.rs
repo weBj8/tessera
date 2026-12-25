@@ -207,7 +207,7 @@ pub struct Claim {
 /// Inodes per block-copy job chunk (§18.2).
 pub const JOB_CHUNK: u64 = 16_384;
 /// `(pool, region)` units per `trim` job chunk (§18.2).
-pub const TRIM_CHUNK: u64 = 4;
+pub const TRIM_CHUNK: u64 = 1;
 /// Finished jobs kept in the configuration.
 const JOBS_KEPT: usize = 32;
 
@@ -337,6 +337,53 @@ impl ClusterConfig {
                 .map(|n| n.id)
                 .min()
         })
+    }
+
+    /// Pure local check matching [`Self::job_claim`]: whether `node` (mounting
+    /// `mounted` read-write) can currently claim any work from a running job.
+    /// Used by `tesserad`'s `job_loop` to avoid sending no-op `JobCmd::Claim`
+    /// commands through Raft while waiting on another node's chunk (§18.2).
+    pub fn has_claimable_job(&self, node: u32, mounted: &[String]) -> bool {
+        let live: BTreeMap<u32, u32> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.down)
+            .map(|n| (n.id, n.incarnation))
+            .collect();
+        if !live.contains_key(&node) {
+            return false;
+        }
+        for j in &self.jobs {
+            if j.state != JobState::Running || !mounted.contains(&j.fs) {
+                continue;
+            }
+            let has_stale = j
+                .claims
+                .iter()
+                .any(|c| live.get(&c.node) != Some(&c.incarnation));
+            let has_live_claim = j
+                .claims
+                .iter()
+                .any(|c| live.get(&c.node) == Some(&c.incarnation));
+            if j.kind == tess_proto::ctl::job_kind::POLICY {
+                if self.policy_coordinator(&j.fs) != Some(node) {
+                    continue;
+                }
+                if has_live_claim || j.chunks_done > 0 {
+                    continue;
+                }
+                if !j.retry.is_empty() || has_stale || j.next_ino == 0 {
+                    return true;
+                }
+            } else if !j.retry.is_empty() || has_stale {
+                return true;
+            } else if j.max_ino == 0 && has_live_claim && j.chunks_done == 0 {
+                continue;
+            } else if j.max_ino == 0 || j.next_ino < j.max_ino {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn job_claim(&mut self, node: u32, mounted: &[String]) -> Option<JobChunk> {
@@ -3679,14 +3726,38 @@ mod tests {
         assert_eq!(c.jobs[0].chunk, TRIM_CHUNK);
         assert_eq!(c.jobs[0].total_chunks(), None);
 
-        // Claim first chunk (0..4), complete it reporting 16 total units -> 4 chunks total.
+        // Add a second peer node so we verify multi-node has_claimable_job gating.
+        c.add_node(Some(2), "n2", "10.0.0.2:1191".parse().unwrap(), false)
+            .unwrap();
+
+        // Claim first chunk (0..1), complete it reporting 16 total units -> 16 chunks total.
         let mounted = vec!["fs0".to_string()];
+        assert!(c.has_claimable_job(1, &mounted));
         let ch0 = c.job_claim(1, &mounted).unwrap();
         assert_eq!(ch0, (tid, "fs0".into(), job_kind::TRIM, 0, 0, TRIM_CHUNK));
-        c.job_done(tid, 1, 0, 4, 512, 16);
-        assert_eq!(c.jobs[0].total_chunks(), Some(4));
+        // While chunk 0 is claimed and max_ino == 0, no node has claimable work
+        // (prevents no-op JobCmd::Claim Raft storms across peer nodes).
+        assert!(!c.has_claimable_job(1, &mounted));
+        assert!(!c.has_claimable_job(2, &mounted));
+        c.job_done(tid, 1, 0, 1, 512, 16);
+        assert_eq!(c.jobs[0].total_chunks(), Some(16));
         assert_eq!(c.jobs[0].chunks_done, 1);
         assert_eq!(c.jobs[0].moved, 512);
+        // Once max_ino is known, peers can claim subsequent regions.
+        assert!(c.has_claimable_job(1, &mounted));
+        assert!(c.has_claimable_job(2, &mounted));
+
+        // If node 1 goes down while holding a chunk, node 2 sees the stale claim
+        // as claimable even when max_ino == 0.
+        let ch1 = c.job_claim(1, &mounted).unwrap();
+        assert_eq!(ch1.4, 1);
+        c.jobs[0].next_ino = 16; // simulate all remaining chunks already handed out
+        assert!(!c.has_claimable_job(2, &mounted));
+        c.nodes[0].down = true;
+        assert!(c.has_claimable_job(2, &mounted));
+        c.nodes[0].down = false;
+        c.jobs[0].claims.clear();
+        c.jobs[0].next_ino = 1;
 
         // Higher-priority restripe preempts trim to Paused; completing restripe resumes trim.
         let rid = c.job_submit("fs0", job_kind::RESTRIPE, 0).unwrap();

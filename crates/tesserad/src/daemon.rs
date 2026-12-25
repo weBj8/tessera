@@ -1294,13 +1294,25 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
         if !running {
             continue;
         }
+        if cur_mounts.is_empty() {
+            continue;
+        }
+        let can_claim = {
+            let g = match w.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.cfg
+                .as_ref()
+                .is_some_and(|c| c.has_claimable_job(me, &cur_mounts))
+        };
+        if !can_claim {
+            continue;
+        }
         let mounted: Vec<Bytes> = cur_mounts
             .into_iter()
             .map(|s| Bytes(s.into_bytes()))
             .collect();
-        if mounted.is_empty() {
-            continue;
-        }
         let Ok(Response::JobChunk {
             id,
             fs,
@@ -1313,6 +1325,7 @@ fn job_loop(w: Watch, socket: std::path::PathBuf) {
             continue;
         };
         if id == 0 {
+            std::thread::sleep(Duration::from_millis(200));
             continue;
         }
         let fs_name = String::from_utf8_lossy(&fs.0).into_owned();
@@ -2228,8 +2241,9 @@ impl Daemon {
         for e in rd.committed {
             let result = match &e.kind {
                 EntryKind::Command(b) => {
-                    changed = true;
-                    Some(self.apply(&b.0))
+                    let (resp, mutated) = self.apply(&b.0);
+                    changed |= mutated;
+                    Some(resp)
                 }
                 _ => None,
             };
@@ -2248,16 +2262,16 @@ impl Daemon {
         Ok(())
     }
 
-    fn apply(&mut self, cmd: &[u8]) -> Response {
+    fn apply(&mut self, cmd: &[u8]) -> (Response, bool) {
         let (base_epoch, config) = match ConfigCmd::from_slice(cmd) {
             Ok(ConfigCmd::Cas { base_epoch, config }) => (base_epoch, config),
             Ok(ConfigCmd::Job(j)) => return self.apply_job(j),
-            Ok(ConfigCmd::S3(s)) => return self.apply_s3(s),
-            Err(_) => return Response::Error(text("undecodable command")),
+            Ok(ConfigCmd::S3(s)) => return (self.apply_s3(s), true),
+            Err(_) => return (Response::Error(text("undecodable command")), false),
         };
         let cur = self.cfg.as_ref().map_or(0, |c| c.cluster.epoch);
         if cur != base_epoch {
-            return Response::Conflict;
+            return (Response::Conflict, false);
         }
         match ClusterConfig::parse(&String::from_utf8_lossy(&config.0)) {
             Ok(mut c) => {
@@ -2274,9 +2288,9 @@ impl Daemon {
                 }
                 let epoch = c.cluster.epoch;
                 self.cfg = Some(c);
-                Response::Updated { epoch }
+                (Response::Updated { epoch }, true)
             }
-            Err(e) => Response::Error(text(e.to_string())),
+            Err(e) => (Response::Error(text(e.to_string())), false),
         }
     }
 
@@ -2295,35 +2309,54 @@ impl Daemon {
 
     /// Apply a job command (deterministic: every replica gets the same
     /// configuration). The epoch stays: nodes do not reinstall anything.
-    fn apply_job(&mut self, j: JobCmd) -> Response {
+    /// Returns `(response, mutated)` so no-op commands (e.g. an empty
+    /// `JobCmd::Claim`) avoid rewriting `cluster.toml` and waking `job_loop`.
+    fn apply_job(&mut self, j: JobCmd) -> (Response, bool) {
         let Some(c) = self.cfg.as_mut() else {
-            return Response::Error(text("no cluster"));
+            return (Response::Error(text("no cluster")), false);
         };
         let s = |b: &Bytes| String::from_utf8_lossy(&b.0).into_owned();
         match j {
             JobCmd::Submit { fs, kind, arg } => match c.job_submit(&s(&fs), kind, arg) {
-                Ok(id) => Response::JobOk { id },
-                Err(e) => Response::Error(text(e.to_string())),
+                Ok(id) => (Response::JobOk { id }, true),
+                Err(e) => (Response::Error(text(e.to_string())), false),
             },
             JobCmd::Claim { node, mounted } => {
                 let m: Vec<String> = mounted.iter().map(s).collect();
+                let prev_mounted = c
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == node && !n.down)
+                    .map(|n| n.mounted.clone());
+                let prev_claims: usize = c.jobs.iter().map(|j| j.claims.len()).sum();
                 match c.job_claim(node, &m) {
-                    Some((id, fs, kind, arg, from, to)) => Response::JobChunk {
-                        id,
-                        fs: Bytes(fs.into_bytes()),
-                        kind,
-                        arg,
-                        from,
-                        to,
-                    },
-                    None => Response::JobChunk {
-                        id: 0,
-                        fs: Bytes::default(),
-                        kind: 0,
-                        arg: 0,
-                        from: 0,
-                        to: 0,
-                    },
+                    Some((id, fs, kind, arg, from, to)) => (
+                        Response::JobChunk {
+                            id,
+                            fs: Bytes(fs.into_bytes()),
+                            kind,
+                            arg,
+                            from,
+                            to,
+                        },
+                        true,
+                    ),
+                    None => {
+                        let mounted_changed = prev_mounted.as_deref() != Some(m.as_slice());
+                        let claims_changed =
+                            c.jobs.iter().map(|j| j.claims.len()).sum::<usize>() != prev_claims;
+                        (
+                            Response::JobChunk {
+                                id: 0,
+                                fs: Bytes::default(),
+                                kind: 0,
+                                arg: 0,
+                                from: 0,
+                                to: 0,
+                            },
+                            mounted_changed || claims_changed,
+                        )
+                    }
                 }
             }
             JobCmd::Done {
@@ -2335,7 +2368,7 @@ impl Daemon {
                 max_ino,
             } => {
                 c.job_done(id, node, from, inodes, moved, max_ino);
-                Response::JobOk { id }
+                (Response::JobOk { id }, true)
             }
             JobCmd::Fail {
                 id,
@@ -2344,42 +2377,54 @@ impl Daemon {
                 error,
             } => {
                 c.job_fail(id, node, from, &s(&error));
-                Response::JobOk { id }
+                (Response::JobOk { id }, true)
             }
             JobCmd::Cancel { id } => {
                 if c.job_cancel(id) {
-                    Response::JobOk { id }
+                    (Response::JobOk { id }, true)
                 } else {
-                    Response::Error(text(format!("no running job {id}")))
+                    (Response::Error(text(format!("no running job {id}"))), false)
                 }
             }
             JobCmd::Release { node } => {
                 c.job_release(node);
-                Response::JobOk { id: 0 }
+                (Response::JobOk { id: 0 }, true)
             }
             JobCmd::Report {
                 node,
                 version,
                 level,
             } => {
-                if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node) {
-                    n.version = s(&version);
+                let ver = s(&version);
+                let mut mutated = false;
+                if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node)
+                    && (n.version != ver || n.level != level)
+                {
+                    n.version = ver;
                     n.level = level;
+                    mutated = true;
                 }
-                Response::JobOk { id: 0 }
+                (Response::JobOk { id: 0 }, mutated)
             }
             JobCmd::Mounts { node, mounted } => {
-                if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node) {
-                    n.mounted = mounted.iter().map(s).collect();
+                let m: Vec<String> = mounted.iter().map(s).collect();
+                let mut mutated = false;
+                if let Some(n) = c.nodes.iter_mut().find(|n| n.id == node)
+                    && n.mounted != m
+                {
+                    n.mounted = m;
+                    mutated = true;
                 }
-                Response::JobOk { id: 0 }
+                (Response::JobOk { id: 0 }, mutated)
             }
             JobCmd::PolicyWake { fs } => {
                 let fname = s(&fs);
+                let mut mutated = false;
                 if let Some(f) = c.filesystems.iter_mut().find(|f| f.name == fname) {
                     f.policy_wake = f.policy_wake.wrapping_add(1);
+                    mutated = true;
                 }
-                Response::JobOk { id: 0 }
+                (Response::JobOk { id: 0 }, mutated)
             }
             JobCmd::Progress {
                 id,
@@ -2389,9 +2434,9 @@ impl Daemon {
                 moved,
             } => {
                 c.job_progress(id, node, from, inodes, moved);
-                Response::JobOk { id }
+                (Response::JobOk { id }, true)
             }
-            JobCmd::Pubkey { node, pubkey } => apply_pubkey_tofu(c, node, &pubkey.0),
+            JobCmd::Pubkey { node, pubkey } => (apply_pubkey_tofu(c, node, &pubkey.0), true),
         }
     }
 
