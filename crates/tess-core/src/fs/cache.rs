@@ -298,7 +298,7 @@ impl<L: LockBackend> QuotaPending<L> {
 }
 
 /// Spare unit buffers kept per bucket.
-const BUCKET_SPARE_BUFS: usize = 4;
+const BUCKET_SPARE_BUFS: usize = 16;
 /// Smaller buffers are not worth keeping.
 const SPARE_MIN: usize = 512;
 
@@ -416,6 +416,9 @@ pub struct Cache<L: LockBackend = CellLock> {
     /// Inode file block → disk address, as mapped while this node held
     /// the inode file's token (`InodeObj { ino: INODE_FILE }`).
     ifile: L::RwLock<BTreeMap<u64, tess_format::addr::BlockPtr>>,
+    /// Inode allocation map region → `(disk address, INO_ALLOC generation)`,
+    /// immutable except under the `FsGlobal` barrier (§9.1).
+    inomap: L::RwLock<BTreeMap<u32, (tess_format::addr::BlockPtr, u32)>>,
     /// Quota usage changes of applied operations, sharded by `(kind, id)`.
     pub qpending: QuotaPending<L>,
     /// 64 mutex-protected hash buckets partitioned by [`cache_bucket_of`] (§11.2).
@@ -490,6 +493,7 @@ impl<L: LockBackend> Cache<L> {
         }
         Self {
             ifile: L::RwLock::new_in(BTreeMap::new(), lock_class::CACHE_META),
+            inomap: L::RwLock::new_in(BTreeMap::new(), lock_class::CACHE_META),
             qpending: QuotaPending::new(),
             buckets,
             tags,
@@ -547,6 +551,17 @@ impl<L: LockBackend> Cache<L> {
     #[inline]
     pub fn ifile_clear(&self) {
         self.ifile.write().clear();
+        self.inomap.write().clear();
+    }
+
+    #[inline]
+    pub fn inomap_get(&self, r: u32) -> Option<(tess_format::addr::BlockPtr, u32)> {
+        self.inomap.read().get(&r).copied()
+    }
+
+    #[inline]
+    pub fn inomap_insert(&self, r: u32, ptr: tess_format::addr::BlockPtr, gen_: u32) {
+        self.inomap.write().insert(r, (ptr, gen_));
     }
 
     #[inline]
@@ -778,6 +793,10 @@ impl<L: LockBackend> Cache<L> {
             == (TokenKey::InodeObj {
                 ino: crate::fs::geo::sysino::INODE_FILE,
             })
+            || *key
+                == (TokenKey::InodeObj {
+                    ino: crate::fs::geo::sysino::INO_ALLOC,
+                })
         {
             self.ifile_clear();
         }

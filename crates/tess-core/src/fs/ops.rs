@@ -442,9 +442,6 @@ pub struct Fs<L: LockBackend = CellLock> {
     /// Inside `sync`, folding quota changes (its transaction must not
     /// commit first).
     folding: bool,
-    /// Inside a probe (`next_inode_keys`) between the retries of another
-    /// operation: no commit, no reload.
-    probing: bool,
     /// Log slot of the node the last create made its inode for
     /// ([`NewInode::for_slot`]): the token prefetch while it waits
     /// (`next_inode_keys`) guesses that node's next inodes.
@@ -645,7 +642,6 @@ impl<L: LockBackend> Fs<L> {
             commit_prev_from: None,
             piece_next: 1,
             folding: false,
-            probing: false,
             ino_slot: None,
             default_copies: 0,
             desc_repl_data: 1,
@@ -1900,7 +1896,6 @@ impl<L: LockBackend> Fs<L> {
         // below, once it is known to.
         let pressed = !read_only
             && !self.folding
-            && !self.probing
             && if self.bulk && self.defer_commit {
                 self.bulk_needs_sync()
             } else {
@@ -1918,7 +1913,7 @@ impl<L: LockBackend> Fs<L> {
                 self.locks.set_want(k, Mode::Ro);
                 return Err(FsError::NeedTok);
             }
-            if self.reload && !self.probing && !self.folding {
+            if self.reload && !self.folding {
                 self.reload = false;
                 // The reload reads live tables (its own operations must
                 // not resolve a snapshot view it has not read yet).
@@ -6290,7 +6285,60 @@ impl<L: LockBackend> Fs<L> {
     /// back from it; the record units are that node's (the last create's
     /// slot), the ones the next create for it takes. Nothing on a read-only, failed or unshared mount, or
     /// without the maps cached.
-    pub fn next_inode_keys(&mut self, n: usize, files: bool) -> Vec<TokenKey> {
+    /// Lightweight read-only cache probe on `&self` (§11.2): skips
+    /// `prepare_run`, allocator-cursor cloning, `tx_commit_sem`, and
+    /// `finish_run`, using a discarded local `OpCtx` so probes never touch
+    /// shared `want_tok` or dirty state.
+    #[inline(never)]
+    fn run_probe_dyn(&self, f: &mut dyn FnMut(&mut Ctx<'_, L>)) {
+        if self.shut || self.stage != Stage::Ready {
+            return;
+        }
+        let Some(geo) = self.geo.as_ref() else {
+            return;
+        };
+        if self.locks.is_enabled() && !self.locks.covers(&barrier_key(), Mode::Ro) {
+            return;
+        }
+        let mut op = alloc::boxed::Box::new(OpCtx::default());
+        let mut c = Ctx {
+            geo,
+            cache: &self.cache,
+            alloc: &self.alloc,
+            locks: &self.locks,
+            op: Some(&mut op),
+            folding: false,
+            slot: self.slot,
+            view: None,
+            snap_recs: Vec::new(),
+            snap_dead: Vec::new(),
+            tx: alloc::boxed::Box::default(),
+            ifile_changed: false,
+            repair_win: None,
+            repair_next: None,
+            has_fileset_links: self.has_fileset_links(),
+            has_subblocks: self.has_subblocks(),
+            has_dir_inline: self.has_dir_inline(),
+            freeing: false,
+            data_nospace: false,
+            alloc_seed: 0,
+            dead_index: None,
+        };
+        f(&mut c);
+    }
+
+    fn run_probe<R>(&self, f: impl FnOnce(&mut Ctx<'_, L>) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.run_probe_dyn(&mut |c| {
+            if let Some(f) = f.take() {
+                out = Some(f(c));
+            }
+        });
+        out
+    }
+
+    pub fn next_inode_keys(&self, n: usize, files: bool) -> Vec<TokenKey> {
         if !self.locks.is_enabled()
             || self.failed
             || self.is_read_only()
@@ -6299,9 +6347,8 @@ impl<L: LockBackend> Fs<L> {
             return Vec::new();
         }
         // The inode maps are read under their tokens, held already.
-        self.probing = true;
         let slot = self.ino_slot;
-        let r = self.run(|c| {
+        self.run_probe(|c| {
             let inos = c.next_inodes(n, slot);
             let mut keys: Vec<TokenKey> = Vec::new();
             let mut unit = None;
@@ -6321,17 +6368,16 @@ impl<L: LockBackend> Fs<L> {
                     keys.push(TokenKey::Range { ino });
                 }
             }
-            Ok(keys)
-        });
-        self.probing = false;
-        r.unwrap_or_default()
+            keys
+        })
+        .unwrap_or_default()
     }
 
     /// Distinct `InodeRec` unit ids (up to `max`, starting with `victim_ino`'s
     /// unit) of entries in `dir`'s cached directory blocks for which `held_xw`
-    /// is false (§9.8). Pure cache probe: queues no I/O and takes no tokens.
+    /// is false (§9.8). Pure cache probe on `&self`: queues no I/O and takes no tokens.
     pub fn dir_unlink_units(
-        &mut self,
+        &self,
         dir: u64,
         victim_ino: u64,
         max: usize,
@@ -6356,8 +6402,7 @@ impl<L: LockBackend> Fs<L> {
         if max == 1 {
             return out;
         }
-        self.probing = true;
-        let r = self.run(|c| {
+        self.run_probe(|c| {
             for ino in c.dir_cached_inos(dir, 256) {
                 let u = c.geo.rec_unit(ino);
                 if !held_xw(u) && !out.contains(&u) {
@@ -6367,10 +6412,7 @@ impl<L: LockBackend> Fs<L> {
                     }
                 }
             }
-            Ok(())
         });
-        self.probing = false;
-        let _ = r;
         out
     }
 
@@ -6380,7 +6422,7 @@ impl<L: LockBackend> Fs<L> {
     /// `InodeRec(RO)` units of the same 64 KiB inode-file block so strip read
     /// coalescing (`prefetch_recs`) merges the block into one I/O.
     pub fn ro_inorec_keys(
-        &mut self,
+        &self,
         unit: u64,
         max: usize,
         held_ro: impl Fn(&TokenKey) -> bool,
@@ -6398,8 +6440,7 @@ impl<L: LockBackend> Fs<L> {
         let mut out = Vec::new();
         let dir = self.active_ro_dir.load(Ordering::Relaxed);
         if dir != 0 {
-            self.probing = true;
-            let _ = self.run(|c| {
+            self.run_probe(|c| {
                 for (ino, ftype) in c.dir_cached_entries(dir, 128) {
                     let u = c.geo.rec_unit(ino);
                     let rk = TokenKey::InodeRec { unit: u };
@@ -6419,9 +6460,7 @@ impl<L: LockBackend> Fs<L> {
                         }
                     }
                 }
-                Ok(())
             });
-            self.probing = false;
         }
         if out.len() < max {
             let per_unit = (sub / isz).max(1);
@@ -6447,7 +6486,7 @@ impl<L: LockBackend> Fs<L> {
     /// `dir` read-only (`Mode::Ro`, §9.3): `Range { ino }` first, then sibling
     /// regular files' `Open` and `Range` keys from `dir`'s cached entries.
     pub fn ro_open_keys(
-        &mut self,
+        &self,
         dir: u64,
         ino: u64,
         max: usize,
@@ -6462,8 +6501,7 @@ impl<L: LockBackend> Fs<L> {
             out.push(self_range);
         }
         if dir != 0 && out.len() < max {
-            self.probing = true;
-            let _ = self.run(|c| {
+            self.run_probe(|c| {
                 for (sib, ftype) in c.dir_cached_entries(dir, 64) {
                     if sib == ino || ftype != tess_format::dir::ftype::REG {
                         continue;
@@ -6472,14 +6510,12 @@ impl<L: LockBackend> Fs<L> {
                         if !held_ro(&k) && !out.contains(&k) {
                             out.push(k);
                             if out.len() >= max {
-                                return Ok(());
+                                return;
                             }
                         }
                     }
                 }
-                Ok(())
             });
-            self.probing = false;
         }
         out
     }
@@ -6487,14 +6523,13 @@ impl<L: LockBackend> Fs<L> {
     /// Representative inode numbers from `dir`'s cached entries (at most one per
     /// distinct `InodeRec` unit, up to `max`) whose `InodeRec` subblock is not
     /// yet resident in `self.cache` (`DirPrefetch`, §11.5). Pure cache probe.
-    pub fn dir_uncached_inos(&mut self, dir: u64, max: usize) -> Vec<u64> {
+    pub fn dir_uncached_inos(&self, dir: u64, max: usize) -> Vec<u64> {
         if !self.locks.is_enabled() || self.failed || self.stage != Stage::Ready || max == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
         let mut units = Vec::new();
-        self.probing = true;
-        let _ = self.run(|c| {
+        self.run_probe(|c| {
             let ipb = c.geo.inodes_per_block();
             for (ino, _) in c.dir_cached_entries(dir, 256) {
                 let u = c.geo.rec_unit(ino);
@@ -6511,9 +6546,7 @@ impl<L: LockBackend> Fs<L> {
                     }
                 }
             }
-            Ok(())
         });
-        self.probing = false;
         out
     }
 
@@ -6522,7 +6555,7 @@ impl<L: LockBackend> Fs<L> {
     /// Entries whose `InodeRec` is already cached with `size == 0` or
     /// `size > max_bytes` are skipped without I/O.
     pub fn dir_small_siblings(
-        &mut self,
+        &self,
         dir: u64,
         after_ino: u64,
         max_bytes: u64,
@@ -6532,8 +6565,7 @@ impl<L: LockBackend> Fs<L> {
             return Vec::new();
         }
         let mut out = Vec::new();
-        self.probing = true;
-        let _ = self.run(|c| {
+        self.run_probe(|c| {
             let entries = c.dir_cached_entries(dir, 256);
             let start = entries
                 .iter()
@@ -6565,9 +6597,7 @@ impl<L: LockBackend> Fs<L> {
                     break;
                 }
             }
-            Ok(())
         });
-        self.probing = false;
         out
     }
 
@@ -7602,6 +7632,27 @@ impl<L: LockBackend> Fs<L> {
         })
     }
 
+    /// Concurrent [`Fs::trim_gen`] running on `&self` with caller-local `op` (§10.4, §11.2).
+    pub fn trim_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        from: u64,
+        budget: u64,
+    ) -> Result<bool, FsError> {
+        self.ready()?;
+        self.run_concurrent(op, true, false, |c| {
+            let d = c.inode_gen(ino, expected_gen)?;
+            if d.mode & mode::S_IFMT != mode::S_IFREG || d.flags & inode::iflags::INLINE_DATA != 0 {
+                return Ok(true);
+            }
+            let mut left = budget;
+            c.free_range_budget(ino, from, u64::MAX, &mut left)?;
+            Ok(left > 0)
+        })
+    }
+
     /// `SEEK_DATA` (`data`) or `SEEK_HOLE` from logical block `from`: the
     /// first block at or after it that is mapped, or a hole. `None` for
     /// data past the last mapped block (holes never run out: the caller
@@ -7816,7 +7867,7 @@ impl<L: LockBackend> Fs<L> {
         let Some(j) = self.jnl.as_ref() else {
             return false;
         };
-        self.cache.dirty_bytes() as u64 * 4 > j.bytes()
+        self.cache.dirty_bytes() as u64 * 2 > j.bytes()
     }
 
     /// [`Fs::needs_sync`] for the mapping of data blocks to write, with
@@ -7832,7 +7883,7 @@ impl<L: LockBackend> Fs<L> {
         let Some(j) = self.jnl.as_ref() else {
             return false;
         };
-        self.cache.dirty_bytes() as u64 * 8 > j.bytes()
+        self.cache.dirty_bytes() as u64 * 4 > j.bytes()
     }
 
     /// Dirty metadata is half way to [`Fs::needs_sync`] and no commit
@@ -7846,8 +7897,8 @@ impl<L: LockBackend> Fs<L> {
         self.commit_open.is_none()
             && !self.failed
             && !self.is_read_only()
-            && (self.cache.dirty_bytes() as u64 * 8 > j.bytes()
-                || self.alloc.n_quarantined() >= 512
+            && (self.cache.dirty_bytes() as u64 * 4 > j.bytes()
+                || self.alloc.n_quarantined() >= 4096
                 || !self.missed.is_empty())
     }
 
@@ -8284,6 +8335,42 @@ impl<L: LockBackend> Fs<L> {
     /// `Nl` drops the units it covers; downgrading `Xw` to `Ro` or `Nl`
     /// fails with `Inval` while any unit it covers is dirty or pinned
     /// (sync first).
+    /// Whether this node holds metadata token `key` in at least `mode`.
+    #[inline]
+    pub fn locks_covers(&self, key: &TokenKey, mode: Mode) -> bool {
+        self.locks.covers(key, mode)
+    }
+
+    /// Concurrent non-barrier token grant/pin on `&self` (§11.2).
+    /// Must only be called for `key != barrier_key()` and `mode != Mode::Nl`
+    /// while holding shared `meta_rwsem` (mutually exclusive with revokes,
+    /// reclaims, reloads, and barrier transitions).
+    pub fn tok_grant_concurrent(&self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        if key == barrier_key() || mode == Mode::Nl {
+            return Err(FsError::Inval);
+        }
+        if self.cache.is_tracing() {
+            let kind = match key {
+                TokenKey::InodeObj { ino } => Some((4, ino)),
+                TokenKey::Inode { ino } => Some((3, ino)),
+                _ => None,
+            };
+            if let Some((k, ino)) = kind {
+                self.cache.push_event(super::cache::MetaEvent {
+                    what: super::cache::MetaOp::Token,
+                    loc: Loc::new(0, 0),
+                    block_type: k,
+                    owner: ino,
+                    logical: mode as u64,
+                    base: self.locks.get_held(&key).map_or(0, |m| m as u64),
+                    lsn: 0,
+                });
+            }
+        }
+        self.locks.insert_held_max(key, mode);
+        Ok(())
+    }
+
     pub fn tok_changed(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
         let barrier = key == barrier_key();
         if self.cache.is_tracing() {
@@ -9591,10 +9678,32 @@ fn grow_inode_file<L: LockBackend>(c: &mut Ctx<'_, L>, lb: u64, last: u64) -> Re
 }
 
 /// Prepare the record of a newly allocated inode; returns its generation.
+fn ifile_is_mapped<L: LockBackend>(c: &mut Ctx<'_, L>, lb: u64) -> Result<bool, FsError> {
+    if lb == 0 {
+        return Ok(true);
+    }
+    if c.view.is_none() && c.cache.ifile_get(lb).is_some() {
+        c.need(
+            TokenKey::InodeObj {
+                ino: sysino::INODE_FILE,
+            },
+            Mode::Ro,
+        )?;
+        return Ok(true);
+    }
+    if let Some(m) = c.bmap(sysino::INODE_FILE, lb, Create::No)? {
+        if !c.ifile_changed && c.view.is_none() {
+            c.cache.ifile_insert(lb, m.ptr);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(super) fn init_record<L: LockBackend>(c: &mut Ctx<'_, L>, ino: u64) -> Result<u32, FsError> {
     let ipb = c.geo.inodes_per_block();
     let lb = ino / ipb;
-    if lb > 0 && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none() {
+    if lb > 0 && !ifile_is_mapped(c, lb)? {
         // New inode file blocks: zero the required block `lb`, speculatively
         // preallocate neighbours while metadata space in `system` permits
         // (§7.5), then build the record without reading stale bytes.
@@ -9665,7 +9774,7 @@ pub(super) fn alloc_and_init_inode<L: LockBackend>(
         && c.alloc
             .with_mgr(|m| m.view.is_some() && !m.ifile_checked_lbs.contains(&lb))
         && !c.pool0_meta_low()
-        && c.bmap(sysino::INODE_FILE, lb, Create::No)?.is_none();
+        && !ifile_is_mapped(c, lb)?;
     if check_needed {
         c.alloc.with_mgr_mut(|m| {
             if m.ifile_checked_lbs.len() >= 128 {
@@ -9819,7 +9928,24 @@ fn create_init_child<L: LockBackend>(
     now: Ts,
     pool: u16,
 ) -> Result<(u64, u32, u32), FsError> {
-    prefetch_cold_create(c, dir, name, n)?;
+    let r = create_init_child_inner(c, dir, name, n, now, pool);
+    if matches!(r, Err(FsError::Need)) {
+        // Cold cache miss: probe all remaining independent blocks in parallel
+        // so the caller fetches them in one round (§9.5, C5).
+        let _ = prefetch_cold_create(c, dir, name, n);
+    }
+    r
+}
+
+#[inline(never)]
+fn create_init_child_inner<L: LockBackend>(
+    c: &mut Ctx<'_, L>,
+    dir: u64,
+    name: &[u8],
+    n: NewInode,
+    now: Ts,
+    pool: u16,
+) -> Result<(u64, u32, u32), FsError> {
     let NewInode {
         mode: mode_,
         uid,

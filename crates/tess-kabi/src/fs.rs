@@ -4609,6 +4609,39 @@ pub unsafe extern "C" fn tess_fs_trim(
     )
 }
 
+/// Concurrent [`tess_fs_trim`] running on `&Fs` with caller-local `op` (§10.4, §11.2).
+/// Writes `1` to `*done` when no blocks remain at or past `from`, `0` otherwise.
+///
+/// # Safety
+/// `f` live under shared or exclusive `meta_rwsem`; `op` live and owned by caller; `done` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_trim_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    expected_gen: u32,
+    from: u64,
+    budget: u64,
+    done: *mut u8,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    // SAFETY: caller contract.
+    result(
+        x.trim_concurrent_gen(&mut op.op, ino, expected_gen, from, budget),
+        |d| unsafe { put(done, u8::from(d)) },
+    )
+}
+
 /// Punch a hole over bytes `off..off + len`; dirty cached data of the
 /// range must have been written back.
 ///
@@ -5755,18 +5788,18 @@ pub unsafe extern "C" fn tess_fs_tok_granted_extra(
 /// `f` live; the three arrays writable for `n` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_prefetch(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     key_type: *mut u32,
     key_ino: *mut u64,
     mode_out: *mut u32,
     n: u32,
     files: bool,
 ) -> u32 {
-    // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
-    let Some(x) = f.fs.as_mut() else { return 0 };
+    let Some(x) = f.fs.as_ref() else { return 0 };
     let mut c = 0usize;
     // Up to four keys per inode (record unit, open, object, range).
     let inodes = if files {
@@ -5778,8 +5811,7 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
         if c == n as usize {
             break;
         }
-        // SAFETY: caller holds `tess_tok_all_lock`.
-        if unsafe { f.tok_ref() }.mode(&k) != tess_proto::types::Mode::Nl {
+        if x.locks_covers(&k, tess_proto::types::Mode::Ro) {
             continue;
         }
         let Some((t, i)) = crate::key_c(&k) else {
@@ -5800,27 +5832,25 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch(
 /// `TESS_KEY_INOREC` (`unit`) in `RO` (§9.3). Returns how many.
 ///
 /// # Safety
-/// `f` live; the three arrays writable for `n` elements.
+/// `f` live under shared or exclusive `meta_rwsem`; the three arrays writable for `n` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_inorec(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     unit: u64,
     key_type: *mut u32,
     key_ino: *mut u64,
     mode_out: *mut u32,
     n: u32,
 ) -> u32 {
-    // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
-    let Some(x) = f.fs.as_mut() else {
+    let Some(x) = f.fs.as_ref() else {
         return 0;
     };
-    // SAFETY: caller holds `tess_tok_all_lock`.
-    let tok = unsafe { &*f.tok };
     let keys = x.ro_inorec_keys(unit, n as usize, |k| {
-        tess_core::tok::covers(tok.mode(k), tess_proto::types::Mode::Ro)
+        x.locks_covers(k, tess_proto::types::Mode::Ro)
     });
     let mut c = 0usize;
     for k in keys {
@@ -5846,10 +5876,10 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_inorec(
 /// regular files' `Open` and `Range` keys. Returns how many.
 ///
 /// # Safety
-/// `f` live; the three arrays writable for `n` elements.
+/// `f` live under shared or exclusive `meta_rwsem`; the three arrays writable for `n` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_open(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     dir: u64,
     ino: u64,
     key_type: *mut u32,
@@ -5857,18 +5887,14 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_open(
     mode_out: *mut u32,
     n: u32,
 ) -> u32 {
-    // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
-    let Some(x) = f.fs.as_mut() else {
+    let Some(x) = f.fs.as_ref() else {
         return 0;
     };
-    // SAFETY: caller holds `tess_tok_all_lock`.
-    let tok = unsafe { &*f.tok };
-    let keys = x.ro_open_keys(dir, ino, n as usize, |k| {
-        tess_core::tok::covers(tok.mode(k), tess_proto::types::Mode::Ro)
-    });
+    let keys = x.ro_open_keys(dir, ino, n as usize, |_| false);
     let mut c = 0usize;
     for k in keys {
         if c == n as usize {
@@ -5892,19 +5918,19 @@ pub unsafe extern "C" fn tess_fs_tok_prefetch_ro_open(
 /// yet cached (`DirPrefetch`, §11.5; at most `n`). Returns how many.
 ///
 /// # Safety
-/// `f` live; `out` writable for `n` elements.
+/// `f` live under shared or exclusive `meta_rwsem`; `out` writable for `n` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_dir_uncached_inos(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     dir: u64,
     out: *mut u64,
     n: u32,
 ) -> u32 {
-    // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
-    let Some(x) = f.fs.as_mut() else {
+    let Some(x) = f.fs.as_ref() else {
         return 0;
     };
     let inos = x.dir_uncached_inos(dir, n as usize);
@@ -5919,21 +5945,21 @@ pub unsafe extern "C" fn tess_fs_dir_uncached_inos(
 /// cached entries for small-file sibling readahead (`DirPrefetch`, §11.5).
 ///
 /// # Safety
-/// `f` live; `out` writable for `n` elements.
+/// `f` live under shared or exclusive `meta_rwsem`; `out` writable for `n` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_dir_small_siblings(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     dir: u64,
     after_ino: u64,
     max_bytes: u64,
     out: *mut u64,
     n: u32,
 ) -> u32 {
-    // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
-    let Some(x) = f.fs.as_mut() else {
+    let Some(x) = f.fs.as_ref() else {
         return 0;
     };
     let inos = x.dir_small_siblings(dir, after_ino, max_bytes, n as usize);
@@ -7162,26 +7188,24 @@ pub unsafe extern "C" fn tess_fs_tok_stat_usable(
 /// `f` must be live; `out_units` writable for `cap` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_dir_unlink_ahead(
-    f: *mut tess_fs,
+    f: *const tess_fs,
     dir: u64,
     victim_ino: u64,
     out_units: *mut u64,
     cap: u32,
 ) -> u32 {
-    // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs(f) }) else {
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
     if out_units.is_null() || cap == 0 {
         return 0;
     }
-    // SAFETY: caller holds `tess_tok_all_lock`.
-    let tok = unsafe { &*f.tok };
-    let Some(x) = f.fs.as_mut() else {
+    let Some(x) = f.fs.as_ref() else {
         return 0;
     };
     let units = x.dir_unlink_units(dir, victim_ino, cap as usize, |u| {
-        tok.mode(&TokenKey::InodeRec { unit: u }) >= Mode::Xw
+        x.locks_covers(&TokenKey::InodeRec { unit: u }, Mode::Xw)
     });
     for (i, &u) in units.iter().enumerate() {
         // SAFETY: `units.len() <= cap as usize`.
@@ -9493,6 +9517,34 @@ pub unsafe extern "C" fn tess_tb_end_revoke_range(
     unsafe { put(seq, r.seq) };
 }
 
+/// Concurrent non-barrier metadata token grant/pin on `&Fs` (§11.2).
+/// Callable under shared `meta_rwsem` for `m != TESS_MODE_NL` and non-barrier keys.
+///
+/// # Safety
+/// `f` must be live and read- or write-locked (`meta_rwsem`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_meta_tok_grant_c(
+    f: *const tess_fs,
+    key_type: u32,
+    ino: u64,
+    m: u32,
+) -> i32 {
+    if !key_is_meta(key_type) {
+        return 0;
+    }
+    // SAFETY: caller holds shared or exclusive `meta_rwsem`.
+    let (Some(f), Some(k), Some(m)) = (unsafe { fs_ref(f) }, key(key_type, ino), mode(m)) else {
+        return TESS_EINVAL;
+    };
+    let Some(x) = f.fs.as_ref() else {
+        return 0;
+    };
+    match x.tok_grant_concurrent(k, m) {
+        Ok(()) => 0,
+        Err(e) => errno(e),
+    }
+}
+
 /// Synchronize a metadata token grant/mode into `Fs`'s metadata lock table.
 ///
 /// # Safety
@@ -10012,6 +10064,35 @@ pub unsafe extern "C" fn tess_fs_getattr_c(
         c.ino = join_view(c.ino, view);
         // SAFETY: caller contract.
         unsafe { put(out, c) };
+    })
+}
+
+/// Concurrent [`tess_fs_getattr_for_change`] running on `&Fs` with caller-local
+/// `op` (§10.4, §11.2).
+///
+/// # Safety
+/// `f` live under shared or exclusive `meta_rwsem`; `op` live and owned by caller; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_getattr_for_change_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    out: *mut tess_attr,
+) -> i32 {
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    result(x.getattr_for_change_concurrent(&mut op.op, ino), |a| {
+        // SAFETY: caller contract.
+        unsafe { put(out, cattr(&a)) };
     })
 }
 

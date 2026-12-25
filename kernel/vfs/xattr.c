@@ -31,12 +31,16 @@ int tess_xattr_get(struct inode *inode, const char *name, void *buf,
 		   size_t size)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	struct tess_op *op = tess_op_new(inode->i_ino);
-	size_t nlen = strlen(name);
+	struct tess_op *op;
+	size_t nlen;
 	size_t len = 0;
 	unsigned int nofs;
 	int err;
 
+	if (tess_no_xattr_valid(inode))
+		return -ENODATA;
+	op = tess_op_new(inode->i_ino);
+	nlen = strlen(name);
 	if (!op)
 		return -ENOMEM;
 	err = tess_meta_begin_concurrent(s, TESS_MODE_RO, &nofs);
@@ -67,6 +71,7 @@ int tess_xattr_set(struct inode *inode, const char *name, const void *value,
 
 	if (!op)
 		return -ENOMEM;
+	tess_no_xattr_clear(inode);
 	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 	if (!err) {
 		err = TESS_RUN_C(s, op, nofs,
@@ -97,9 +102,12 @@ static int tess_xattr_handler_get(const struct xattr_handler *h,
 				  const char *name, void *buf, size_t size)
 {
 	size_t len;
-	char *n = full_name(h->prefix, name, &len);
+	char *n;
 	int err;
 
+	if (tess_no_xattr_valid(inode))
+		return -ENODATA;
+	n = full_name(h->prefix, name, &len);
 	if (!n)
 		return -ENOMEM;
 	err = tess_xattr_get(inode, n, buf, size);
@@ -155,6 +163,9 @@ ssize_t tess_listxattr(struct dentry *d, char *buf, size_t size)
 	size_t len = 0, i, out = 0;
 	char *all = NULL;
 	int err;
+
+	if (tess_no_xattr_valid(inode))
+		return 0;
 
 	{
 		struct tess_op *op = tess_op_new(inode->i_ino);
@@ -337,6 +348,7 @@ void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id)
 
 		while ((inode = tess_icached_rcu_next(s, &w))) {
 			forget_all_cached_acls(inode);
+			tess_no_xattr_clear(inode);
 			iput(inode);
 		}
 	}

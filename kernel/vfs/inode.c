@@ -29,6 +29,30 @@ static struct tess_ts tts(struct timespec64 t)
 	return (struct tess_ts){ .sec = t.tv_sec, .nsec = t.tv_nsec };
 }
 
+bool tess_no_xattr_valid(struct inode *inode)
+{
+	struct tess_inode *ti = TESS_I(inode);
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+	u64 unit;
+
+	if (!READ_ONCE(ti->no_xattr))
+		return false;
+	if (tess_is_snap_ino(inode->i_ino))
+		return true;
+	smp_rmb();
+	unit = READ_ONCE(ti->xattr_unit);
+	if (tess_rec_base_gen(s, unit) != READ_ONCE(ti->xattr_rec_base))
+		return false;
+	return tess_tok_mode_key(s, TESS_KEY_INOREC, unit) >= TESS_MODE_RO;
+}
+
+void tess_no_xattr_clear(struct inode *inode)
+{
+	WRITE_ONCE(TESS_I(inode)->no_xattr, false);
+	if (inode->i_flags & S_NOSEC)
+		inode->i_flags &= ~S_NOSEC;
+}
+
 /*
  * Install attributes read from the core. While `size_valid` is set the
  * node holds bytes of the file's range token in XW and its in-memory size
@@ -51,8 +75,30 @@ void tess_inode_set_attr(struct inode *inode, const struct tess_attr *a)
 	inode->i_generation = a->generation;
 	inode->i_blocks = a->blocks;
 	TESS_I(inode)->iflags = a->flags & ~TESS_IFL_NO_XATTR;
-	if ((a->flags & TESS_IFL_NO_XATTR) && !S_ISLNK(inode->i_mode))
-		cache_no_acl(inode);
+	if (a->flags & TESS_IFL_NO_XATTR) {
+		struct tess_sb *s = TESS_SB(inode->i_sb);
+		struct tess_inode *ti = TESS_I(inode);
+		u64 unit = 0;
+
+		if (!S_ISLNK(inode->i_mode))
+			cache_no_acl(inode);
+		if (tess_is_snap_ino(inode->i_ino) ||
+		    tess_tok_rec_key(s, inode->i_ino, &unit) >= TESS_MODE_RO) {
+			WRITE_ONCE(ti->xattr_unit, unit);
+			WRITE_ONCE(ti->xattr_rec_base,
+				   tess_rec_base_gen(s, unit));
+			smp_wmb();
+			WRITE_ONCE(ti->no_xattr, true);
+			if (inode->i_mode & (S_ISUID | S_ISGID))
+				inode->i_flags &= ~S_NOSEC;
+			else
+				inode_has_no_xattr(inode);
+		} else {
+			tess_no_xattr_clear(inode);
+		}
+	} else {
+		tess_no_xattr_clear(inode);
+	}
 	/* Snapshot files keep their read-only flags (tess_iget). */
 	if (!tess_is_snap_ino(inode->i_ino)) {
 		unsigned int fl = 0;
@@ -975,6 +1021,8 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 		err = PTR_ERR(inode);
 		goto release;
 	}
+	if (S_ISREG(mode))
+		WRITE_ONCE(s->ship_ino, inode->i_ino);
 	err = tess_acl_init(inode, dflt, acl);
 	dflt = acl = NULL;
 	set_dentry_gen(d, gen);
@@ -1214,6 +1262,8 @@ static int tess_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 		err = PTR_ERR(inode);
 		goto release;
 	}
+	if (S_ISREG(mode))
+		WRITE_ONCE(s->ship_ino, inode->i_ino);
 	err = tess_acl_init(inode, dflt, acl);
 	dflt = acl = NULL;
 	WRITE_ONCE(TESS_I(inode)->tmpfile, true);
@@ -1256,31 +1306,36 @@ static void give_rec(struct tess_sb *s, struct inode *inode)
 
 #define TESS_UNLINK_AHEAD 16
 
-struct tess_unlink_ahead {
-	struct tess_sb *s;
-	u64 unit[TESS_UNLINK_AHEAD];
-};
-
-static int unlink_ahead_one(void *arg, int i)
-{
-	struct tess_unlink_ahead *a = arg;
-
-	if (!tess_tok_get(a->s, TESS_KEY_INOREC, a->unit[i], TESS_MODE_XW))
-		tess_tok_put(a->s, TESS_KEY_INOREC, a->unit[i]);
-	return 0;
-}
-
 static void prefetch_dir_unlinks(struct tess_sb *s, u64 dir, u64 victim_ino)
 {
-	struct tess_unlink_ahead a = { .s = s };
-	u32 n;
+	u64 unit[TESS_UNLINK_AHEAD];
+	u64 u0 = 0;
+	unsigned int nofs;
+	u32 n, i;
 
-	tess_lock(s);
-	n = tess_fs_dir_unlink_ahead(s->fs, dir, victim_ino, a.unit,
+	if (tess_tok_rec_key(s, victim_ino, &u0) >= TESS_MODE_XW)
+		return;
+	nofs = tess_rd_lock(s);
+	n = tess_fs_dir_unlink_ahead(s->fs, dir, victim_ino, unit,
 				     TESS_UNLINK_AHEAD);
-	tess_unlock(s);
-	if (n > 1)
-		tess_parallel(tm.job_wq, n, unlink_ahead_one, &a);
+	tess_rd_unlock(s, nofs);
+	if (n > 1) {
+		struct tess_tok_extra *x = kmalloc(sizeof(*x), GFP_NOFS);
+
+		if (!x)
+			return;
+		x->n = 0;
+		for (i = 1; i < n && x->n < TESS_TOK_EXTRA_MAX; i++) {
+			x->type[x->n] = TESS_KEY_INOREC;
+			x->ino[x->n] = unit[i];
+			x->mode[x->n] = TESS_MODE_XW;
+			x->n++;
+		}
+		if (!tess_tok_get_with(s, TESS_KEY_INOREC, unit[0],
+				       TESS_MODE_XW, x))
+			tess_tok_put(s, TESS_KEY_INOREC, unit[0]);
+		kfree(x);
+	}
 }
 
 static noinline int ship_remove(struct inode *dir, struct dentry *d, u32 node,
@@ -1633,19 +1688,24 @@ static const char *tess_get_link(struct dentry *d, struct inode *inode,
  * builds one transaction bigger than the journal. Called with the mount
  * locked (tess_meta_begin); the lock is dropped between steps.
  */
-static int tess_trim(struct tess_sb *s, u64 ino, u32 gen, u64 from)
+static int tess_trim_concurrent(struct tess_sb *s, struct tess_op *op,
+				unsigned int *nofsp, u64 ino, u32 gen, u64 from)
 {
-	bool done = false;
+	u8 done_u8 = 0;
+	bool done_b = false;
 	int err = 0;
 
-	while (!err && !done) {
-		err = TESS_RUN(s, tess_fs_trim(s->fs, ino, gen, from,
-					       TESS_TRIM_BUDGET, &done));
+	while (!err && !done_u8 && !done_b) {
+		err = TESS_RUN_C(s, op, *nofsp,
+				 tess_fs_trim_c(s->fs, op, ino, gen, from,
+						TESS_TRIM_BUDGET, &done_u8),
+				 tess_fs_trim(s->fs, ino, gen, from,
+					      TESS_TRIM_BUDGET, &done_b));
 		tess_obj_gone_ino(s, ino);
-		if (!err && !done) {
-			tess_meta_end(s);
+		if (!err && !done_u8 && !done_b) {
+			tess_meta_end_concurrent(s, *nofsp);
 			cond_resched();
-			err = tess_meta_begin(s, TESS_MODE_XW);
+			err = tess_meta_begin_concurrent(s, TESS_MODE_XW, nofsp);
 			if (err)
 				return err;
 		}
@@ -1741,17 +1801,32 @@ static int tess_setattr(struct mnt_idmap *idmap, struct dentry *d,
 		}
 		tess_op_free(op);
 	} else {
-		err = tess_meta_begin(s, TESS_MODE_XW);
-		if (err)
+		struct tess_op *op = tess_op_new(inode->i_ino);
+		unsigned int nofs;
+
+		if (!op) {
+			err = -ENOMEM;
 			goto out;
-		/* Shrinking: free the blocks past the new end in bounded steps
-		 * first (a crash meanwhile leaves holes inside the old size). */
-		err = tess_trim(s, inode->i_ino, inode->i_generation,
+		}
+		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+		if (!err) {
+			/* Shrinking: free the blocks past the new end in
+			 * bounded steps first (a crash meanwhile leaves holes
+			 * inside the old size). */
+			err = tess_trim_concurrent(
+				s, op, &nofs, inode->i_ino, inode->i_generation,
 				DIV_ROUND_UP(ia->ia_size, s->block_size));
-		if (!err)
-			err = TESS_RUN(s, tess_fs_setattr(s->fs, inode->i_ino,
-							  &sa, tess_now(), &a));
-		tess_meta_end(s);
+			if (!err)
+				err = TESS_RUN_C(
+					s, op, nofs,
+					tess_fs_setattr_c(s->fs, op,
+							  inode->i_ino, &sa,
+							  tess_now(), &a),
+					tess_fs_setattr(s->fs, inode->i_ino,
+							&sa, tess_now(), &a));
+			tess_meta_end_concurrent(s, nofs);
+		}
+		tess_op_free(op);
 	}
 	if (err)
 		goto out;
@@ -1812,19 +1887,6 @@ int tess_set_mode(struct inode *inode, struct iattr *ia)
 	return err;
 }
 
-/*
- * stat does not write this file's dirty pages for st_blocks: more of it
- * is cached than one writeback group maps (whose mapping is the one that
- * waits for a commit first, tess_fs_map_range).
- */
-static bool tess_stat_estimates(struct inode *inode)
-{
-	u64 bs = TESS_SB(inode->i_sb)->block_size;
-
-	return (u64)inode->i_mapping->nrpages << PAGE_SHIFT >
-	       (u64)TESS_MAP_RANGE_MAX * bs;
-}
-
 static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 			struct kstat *stat, u32 mask, unsigned int flags)
 {
@@ -1835,19 +1897,6 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 	/* Another node may have changed it, or be writing it (its size and
 	 * times, §9.2); skip only if asked to. */
 	if (!(flags & AT_STATX_DONT_SYNC)) {
-		/* Blocks are allocated at writeback: write dirty pages first
-		 * so st_blocks counts them (as delalloc reservations would).
-		 * Not those of a large file: its writeback takes as long as
-		 * the disks do, and an ls -l waited for all of it (and for
-		 * the commit its mapping waits for); its blocks are estimated
-		 * below instead. */
-		if (S_ISREG(inode->i_mode) && (mask & STATX_BLOCKS) &&
-		    !tess_stat_estimates(inode) &&
-		    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY)) {
-			err = filemap_write_and_wait(inode->i_mapping);
-			if (err)
-				return err;
-		}
 		if (!(flags & AT_STATX_FORCE_SYNC) &&
 		    tess_statcache_valid(inode, mask)) {
 			err = 0;
@@ -1861,18 +1910,27 @@ static int tess_getattr(struct mnt_idmap *idmap, const struct path *path,
 			return err;
 	}
 	generic_fillattr(idmap, mask, inode, stat);
-	/* A large file with pages not written back yet: they will take at
-	 * most the cached bytes, and the file at most its size. */
-	if (S_ISREG(inode->i_mode) && tess_stat_estimates(inode) &&
+	/* Dirty or in-writeback cached pages not yet allocated on disk:
+	 * estimate st_blocks as delayed allocation does instead of forcing
+	 * synchronous writeback inside stat(2) (§11.2). */
+	if (S_ISREG(inode->i_mode) &&
 	    (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
 	     mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))) {
-		u64 bs = TESS_SB(inode->i_sb)->block_size;
-		u64 cached = (u64)inode->i_mapping->nrpages << PAGE_SHIFT;
-		u64 est = min(roundup((u64)i_size_read(inode), bs) >> 9,
-			      stat->blocks + (roundup(cached, bs) >> 9));
+		u64 sz = (u64)i_size_read(inode);
 
-		if (est > stat->blocks)
-			stat->blocks = est;
+		if (sz > TESS_INLINE_MAX) {
+			struct tess_sb *s = TESS_SB(inode->i_sb);
+			u64 bs = s->block_size;
+			u64 sub = s->rec_per_unit ?
+				  (u64)s->rec_per_unit * 1024 : bs;
+			u64 unit = sz < bs ? min_t(u64, sub, bs) : bs;
+			u64 cached = (u64)inode->i_mapping->nrpages << PAGE_SHIFT;
+			u64 est = min(roundup(sz, unit) >> 9,
+				      stat->blocks + (roundup(cached, unit) >> 9));
+
+			if (est > stat->blocks)
+				stat->blocks = est;
+		}
 	}
 	/* chattr flags (statx attributes). */
 	{
@@ -2036,6 +2094,8 @@ int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 {
 	struct tess_attr a;
 	struct inode *inode = NULL;
+	struct tess_op *op;
+	unsigned int nofs;
 	bool dropped = false;
 	int err;
 
@@ -2044,35 +2104,48 @@ int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 		return 0;
 	if (err)
 		return err;
-again:
-	err = tess_meta_begin(s, TESS_MODE_XW);
-	if (err)
+	op = tess_op_new(ino);
+	if (!op) {
+		err = -ENOMEM;
 		goto unpin;
+	}
+again:
+	err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
+	if (err)
+		goto free_op;
 	/* Free it only if this is still the unlinked inode. */
-	err = TESS_RUN(s, tess_fs_getattr_for_change(s->fs, ino, &a));
+	err = TESS_RUN_C(s, op, nofs,
+			 tess_fs_getattr_for_change_c(s->fs, op, ino, &a),
+			 tess_fs_getattr_for_change(s->fs, ino, &a));
 	if (!err && (!gen || a.generation == gen) && !a.nlink) {
 		if (!dropped) {
 			/* Look up this node's cached copy of exact (ino, gen)
 			 * outside meta_rwsem before freeing any block or record
 			 * so its dirty pages cannot land on a reused inode. */
-			tess_meta_end(s);
+			tess_meta_end_concurrent(s, nofs);
 			inode = ilookup5(s->sb, ino, iget_test, &a);
 			if (inode && !drop_freed(inode))
-				goto unpin;	/* its last close frees it */
+				goto free_op;	/* its last close frees it */
 			dropped = true;
 			goto again;
 		}
 		if (S_ISREG(a.mode))
-			err = tess_trim(s, ino, a.generation, 0);
+			err = tess_trim_concurrent(s, op, &nofs, ino,
+						   a.generation, 0);
 		if (!err)
-			err = TESS_RUN(s, tess_fs_free_inode(s->fs, ino,
-							     a.generation));
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_free_inode_c(s->fs, op, ino,
+							      a.generation),
+					 tess_fs_free_inode(s->fs, ino,
+							    a.generation));
 		if (!err)
 			err = 1;
 	} else if (err == -ESTALE) {
 		err = 0;	/* already freed */
 	}
-	tess_meta_end(s);
+	tess_meta_end_concurrent(s, nofs);
+free_op:
+	tess_op_free(op);
 unpin:
 	tess_tok_put_mode(s, TESS_KEY_OPEN, ino, TESS_MODE_XW);
 	if (inode)

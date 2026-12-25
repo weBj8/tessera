@@ -263,6 +263,25 @@ impl<L: LockBackend> Locks<L> {
         }
     }
 
+    /// Record a concurrent non-downgrading grant/pin on `key`, skipping if
+    /// `key` is revoking (checked atomically under its bucket lock, §11.2).
+    pub fn insert_held_max(&self, key: TokenKey, mode: Mode) {
+        if let Some(m) = self.bucket_of(&key) {
+            let mut b = m.lock();
+            if b.revoking.contains(&key) {
+                return;
+            }
+            if let Some(e) = b.held.get_mut(&key) {
+                if mode > e.0 {
+                    e.0 = mode;
+                }
+            } else {
+                let g = self.next_grant_gen.fetch_add(1, Ordering::Relaxed);
+                b.held.insert(key, (mode, g));
+            }
+        }
+    }
+
     pub fn remove_held(&self, key: &TokenKey) {
         if let Some(m) = self.bucket_of(key) {
             m.lock().held.remove(key);

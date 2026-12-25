@@ -3233,10 +3233,13 @@ void tess_dir_prefetch_meta(struct inode *dir)
 	w = kmalloc(sizeof(*w), GFP_NOFS | __GFP_NOWARN);
 	if (!w)
 		return;
-	tess_lock(s);
-	w->n = tess_fs_dir_uncached_inos(s->fs, dir->i_ino, w->inos,
-					 TESS_DIR_PF_UNITS);
-	tess_unlock(s);
+	{
+		unsigned int nofs = tess_rd_lock(s);
+
+		w->n = tess_fs_dir_uncached_inos(s->fs, dir->i_ino, w->inos,
+						 TESS_DIR_PF_UNITS);
+		tess_rd_unlock(s, nofs);
+	}
 	if (!w->n || atomic_inc_return(&s->ra_dir_active) >
 		     TESS_DIR_RA_MAX_ACTIVE) {
 		if (w->n)
@@ -3512,12 +3515,15 @@ static void tess_small_file_ra(struct file *file)
 		dput(parent);
 		return;
 	}
-	tess_lock(s);
-	w->n = tess_fs_dir_small_siblings(s->fs, dir->i_ino,
-					  cur_after ?: inode->i_ino,
-					  TESS_SMALL_RA_MAX, w->inos,
-					  TESS_SF_FILES);
-	tess_unlock(s);
+	{
+		unsigned int nofs = tess_rd_lock(s);
+
+		w->n = tess_fs_dir_small_siblings(s->fs, dir->i_ino,
+						  cur_after ?: inode->i_ino,
+						  TESS_SMALL_RA_MAX, w->inos,
+						  TESS_SF_FILES);
+		tess_rd_unlock(s, nofs);
+	}
 	if (w->n && atomic_inc_return(&s->ra_dir_active) <=
 		    TESS_DIR_RA_MAX_ACTIVE) {
 		WRITE_ONCE(dti->sf_cursor, w->inos[w->n - 1]);
@@ -3815,7 +3821,8 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 			inode_lock_shared(inode);
 			if (pos + (loff_t)cnt <= i_size_read(inode) &&
-			    !inode->i_mapping->nrpages && IS_NOSEC(inode)) {
+			    !inode->i_mapping->nrpages && IS_NOSEC(inode) &&
+			    tess_no_xattr_valid(inode)) {
 				ret = generic_write_checks(iocb, from);
 				if (ret <= 0) {
 					inode_unlock_shared(inode);
@@ -3854,6 +3861,8 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		range_put_bytes(inode, TESS_MODE_XW, start, end);
 		return ret;
 	}
+	if (IS_NOSEC(inode) && !tess_no_xattr_valid(inode))
+		inode->i_flags &= ~S_NOSEC;
 	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);

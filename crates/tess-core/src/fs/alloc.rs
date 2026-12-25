@@ -2384,11 +2384,22 @@ impl<L: LockBackend> Ctx<'_, L> {
     }
 
     fn ino_map(&mut self, r: u32) -> Result<(BlockPtr, tess_format::block::Expect), FsError> {
+        if self.view.is_none()
+            && let Some((a, g)) = self.cache.inomap_get(r)
+        {
+            return Ok((
+                a,
+                self.expect(BlockType::InoAlloc, sysino::INO_ALLOC, g, u64::from(r)),
+            ));
+        }
         let a = self
             .bmap(sysino::INO_ALLOC, u64::from(r), Create::No)?
             .ok_or(FsError::Corrupt)?
             .ptr;
         let g = self.sys_gen(sysino::INO_ALLOC)?;
+        if self.view.is_none() {
+            self.cache.inomap_insert(r, a, g);
+        }
         Ok((
             a,
             self.expect(BlockType::InoAlloc, sysino::INO_ALLOC, g, u64::from(r)),

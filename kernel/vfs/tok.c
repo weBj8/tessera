@@ -645,6 +645,31 @@ void tess_range_granted(struct tess_sb *s, u64 ino, u32 got, u64 seq)
 	range_added(s, ino, &added);
 }
 
+static inline bool tess_key_is_barrier(u32 key_type, u64 ino)
+{
+	return key_type == TESS_KEY_META;
+}
+
+/* Filter out candidate prefetch keys already held locally (per-bucket lock). */
+static void tok_filter_extras(struct tess_sb *s, struct tess_tok_extra *x,
+			      u32 min_mode)
+{
+	u32 i, out = 0;
+
+	for (i = 0; x && i < x->n; i++) {
+		if (tess_tok_mode_key(s, x->type[i], x->ino[i]) >= min_mode)
+			continue;
+		if (out != i) {
+			x->type[out] = x->type[i];
+			x->ino[out] = x->ino[i];
+			x->mode[out] = x->mode[i];
+		}
+		out++;
+	}
+	if (x)
+		x->n = out;
+}
+
 /* Install extras granted with an acquire; caller holds s->meta_rwsem write. */
 static void tok_install_extras_locked(struct tess_sb *s,
 				      struct tess_tok_extra *x)
@@ -657,6 +682,23 @@ static void tok_install_extras_locked(struct tess_sb *s,
 						      &x->added[i]);
 		if (tess_key_is_meta(x->type[i]))
 			tess_fs_meta_tok_changed(s->fs, x->type[i], x->ino[i],
+						 held);
+	}
+}
+
+/* Install non-barrier extras granted with an acquire under shared meta_rwsem. */
+static void tok_install_extras_rd(struct tess_sb *s,
+				  struct tess_tok_extra *x)
+{
+	u32 i;
+
+	for (i = 0; x && i < x->n; i++) {
+		u32 held = tess_tok_granted_extra_key(s, x->type[i], x->ino[i],
+						      x->mode[i], x->seq[i],
+						      &x->added[i]);
+		if (tess_key_is_meta(x->type[i]) &&
+		    !tess_key_is_barrier(x->type[i], x->ino[i]))
+			tess_fs_meta_tok_grant_c(s->fs, x->type[i], x->ino[i],
 						 held);
 	}
 }
@@ -681,9 +723,14 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 {
 	int b = tok_bucket_idx(key_type, ino);
 	bool meta = tess_key_is_meta(key_type) != 0;
+	bool barrier = tess_key_is_barrier(key_type, ino);
+	u32 i;
 
 	if (b < 0)
 		return b;
+	for (i = 0; x && i < x->n && !barrier; i++)
+		if (tess_key_is_barrier(x->type[i], x->ino[i]))
+			barrier = true;
 	for (;;) {
 		u32 got;
 		u64 seq;
@@ -692,7 +739,7 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		if (meta) {
+		if (meta && barrier) {
 			tess_lock(s);
 			r = tess_tok_pin_key(s, key_type, ino, mode, &ev);
 			if (r == TESS_TOK_PINNED) {
@@ -702,6 +749,17 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 							 held);
 			}
 			tess_unlock(s);
+		} else if (meta) {
+			unsigned int nofs = tess_rd_lock(s);
+
+			r = tess_tok_pin_key(s, key_type, ino, mode, &ev);
+			if (r == TESS_TOK_PINNED) {
+				u32 held = tess_tok_mode_key(s, key_type, ino);
+
+				tess_fs_meta_tok_grant_c(s->fs, key_type, ino,
+							 held);
+			}
+			tess_rd_unlock(s, nofs);
 		} else {
 			r = tess_tok_pin_key(s, key_type, ino, mode, &ev);
 		}
@@ -720,8 +778,15 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 			err = tok_acquire_x(s, key_type, ino, mode, x, &got,
 					    &seq);
 			if (meta || (x && x->n)) {
-				tess_lock(s);
-				tok_install_extras_locked(s, x);
+				unsigned int nofs = 0;
+
+				if (barrier) {
+					tess_lock(s);
+					tok_install_extras_locked(s, x);
+				} else {
+					nofs = tess_rd_lock(s);
+					tok_install_extras_rd(s, x);
+				}
 				if (x) {
 					xn = x->n;
 					x->n = 0;
@@ -733,7 +798,10 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 						s, ino, got, 0, U64_MAX, seq,
 						tess_now_ms(), &added);
 					tok_inflight_end(s);
-					tess_unlock(s);
+					if (barrier)
+						tess_unlock(s);
+					else
+						tess_rd_unlock(s, nofs);
 					tok_extras_added(s, x, xn);
 					range_added(s, ino, &added);
 					continue;
@@ -742,13 +810,22 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 					u32 held = tess_tok_granted_key(
 						s, key_type, ino, got, seq,
 						tess_now_ms());
-					if (meta)
-						tess_fs_meta_tok_changed(
-							s->fs, key_type, ino,
-							held);
+					if (meta) {
+						if (barrier)
+							tess_fs_meta_tok_changed(
+								s->fs, key_type,
+								ino, held);
+						else
+							tess_fs_meta_tok_grant_c(
+								s->fs, key_type,
+								ino, held);
+					}
 				}
 				tok_inflight_end(s);
-				tess_unlock(s);
+				if (barrier)
+					tess_unlock(s);
+				else
+					tess_rd_unlock(s, nofs);
 				tok_extras_added(s, x, xn);
 			} else {
 				if (!err && key_type == TESS_KEY_RANGE) {
@@ -776,7 +853,7 @@ int tess_tok_get_with(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 {
 	int b;
-	bool meta;
+	bool meta, barrier;
 
 	if (key_type == TESS_KEY_RANGE) {
 		struct tess_brange added;
@@ -787,6 +864,7 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	if (b < 0)
 		return b;
 	meta = tess_key_is_meta(key_type) != 0;
+	barrier = tess_key_is_barrier(key_type, ino);
 	for (;;) {
 		u32 got;
 		u64 seq;
@@ -795,7 +873,7 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 
 		if (READ_ONCE(s->expelled))
 			return -EIO;
-		if (meta) {
+		if (meta && barrier) {
 			tess_lock(s);
 			r = tess_tok_pin_key(s, key_type, ino, mode, &ev);
 			if (r == TESS_TOK_PINNED) {
@@ -805,6 +883,17 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 							 held);
 			}
 			tess_unlock(s);
+		} else if (meta) {
+			unsigned int nofs = tess_rd_lock(s);
+
+			r = tess_tok_pin_key(s, key_type, ino, mode, &ev);
+			if (r == TESS_TOK_PINNED) {
+				u32 held = tess_tok_mode_key(s, key_type, ino);
+
+				tess_fs_meta_tok_grant_c(s->fs, key_type, ino,
+							 held);
+			}
+			tess_rd_unlock(s, nofs);
 		} else {
 			r = tess_tok_pin_key(s, key_type, ino, mode, &ev);
 		}
@@ -823,7 +912,7 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			tok_inflight_end(s);
 			return err;
 		}
-		if (meta) {
+		if (meta && barrier) {
 			u32 held;
 
 			tess_lock(s);
@@ -832,6 +921,15 @@ int tess_tok_get(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 			tess_fs_meta_tok_changed(s->fs, key_type, ino, held);
 			tok_inflight_end(s);
 			tess_unlock(s);
+		} else if (meta) {
+			unsigned int nofs = tess_rd_lock(s);
+			u32 held;
+
+			held = tess_tok_granted_key(s, key_type, ino, got, seq,
+						    tess_now_ms());
+			tess_fs_meta_tok_grant_c(s->fs, key_type, ino, held);
+			tok_inflight_end(s);
+			tess_rd_unlock(s, nofs);
 		} else {
 			tess_tok_granted_key(s, key_type, ino, got, seq,
 					     tess_now_ms());
@@ -1014,7 +1112,6 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	if (key_type == TESS_KEY_INOREC) {
 		x = kmalloc(sizeof(*x), GFP_NOFS);
 		if (x) {
-			tess_tok_all_lock(s);
 			x->n = mode == TESS_MODE_RO ?
 				tess_fs_tok_prefetch_ro_inorec(
 					s->fs, ino, x->type, x->ino, x->mode,
@@ -1023,7 +1120,7 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 					s->fs, x->type, x->ino, x->mode,
 					TESS_TOK_PREFETCH,
 					!tess_dir_serving());
-			tess_tok_all_unlock(s);
+			tok_filter_extras(s, x, TESS_MODE_RO);
 		}
 	}
 	tok_inflight_begin(s);
@@ -1048,10 +1145,56 @@ static int tok_fetch(struct tess_sb *s, u32 key_type, u64 ino, u32 mode)
 	return err;
 }
 
+/* Acquire a non-barrier metadata token; caller holds s->meta_rwsem read. */
+static int tok_fetch_rd(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
+			unsigned int *nofsp)
+{
+	struct tess_tok_extra *x = NULL;
+	u32 got, held;
+	u64 seq;
+	int err;
+
+	if (key_type == TESS_KEY_INOREC) {
+		x = kmalloc(sizeof(*x), GFP_NOFS);
+		if (x) {
+			x->n = mode == TESS_MODE_RO ?
+				tess_fs_tok_prefetch_ro_inorec(
+					s->fs, ino, x->type, x->ino, x->mode,
+					TESS_TOK_PREFETCH) :
+				tess_fs_tok_prefetch(
+					s->fs, x->type, x->ino, x->mode,
+					TESS_TOK_PREFETCH,
+					!tess_dir_serving());
+			tok_filter_extras(s, x, TESS_MODE_RO);
+		}
+	}
+	tok_inflight_begin(s);
+	tess_rd_unlock(s, *nofsp);
+	if (READ_ONCE(s->expelled)) {
+		err = -EIO;
+		if (x)
+			x->n = 0;
+	} else {
+		err = tok_acquire_x(s, key_type, ino, mode, x, &got, &seq);
+	}
+	*nofsp = tess_rd_lock(s);
+	tok_install_extras_rd(s, x);
+	kfree(x);
+	if (!err) {
+		held = tess_tok_granted_key(s, key_type, ino, got, seq,
+					    tess_now_ms());
+		if (tess_key_is_meta(key_type))
+			tess_fs_meta_tok_grant_c(s->fs, key_type, ino, held);
+	}
+	tok_inflight_end(s);
+	return err;
+}
+
 int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
 		       u64 *seq)
 {
 	struct tess_tok_extra *x = NULL;
+	unsigned int nofs;
 	int err;
 
 	if (ino == READ_ONCE(s->ship_ino))
@@ -1059,19 +1202,19 @@ int tess_tok_open_once(struct tess_sb *s, u64 ino, u32 mode, u32 *got,
 	if (!x)
 		return tess_tok_acquire_once(0, s->fs_id, TESS_KEY_OPEN, ino,
 					     mode, NULL, got, seq, NULL);
-	tess_lock(s);
+	nofs = tess_rd_lock(s);
 	tess_tok_all_lock(s);
 	x->n = tess_fs_tok_prefetch_shipped(s->fs, ino, x->type, x->ino,
 					    x->mode, TESS_TOK_PREFETCH);
 	tess_tok_all_unlock(s);
 	tok_inflight_begin(s);
-	tess_unlock(s);
+	tess_rd_unlock(s, nofs);
 	err = tess_tok_acquire_with_once(0, s->fs_id, TESS_KEY_OPEN, ino, mode,
 					 x, got, seq);
-	tess_lock(s);
-	tok_install_extras_locked(s, x);
+	nofs = tess_rd_lock(s);
+	tok_install_extras_rd(s, x);
 	tok_inflight_end(s);
-	tess_unlock(s);
+	tess_rd_unlock(s, nofs);
 	kfree(x);
 	return err;
 }
@@ -1080,6 +1223,7 @@ int tess_tok_open_ro_once(struct tess_sb *s, u64 dir_ino, u64 ino, u32 *got,
 			  u64 *seq)
 {
 	struct tess_tok_extra *x;
+	unsigned int nofs;
 	u32 xn;
 	int err;
 
@@ -1090,21 +1234,20 @@ int tess_tok_open_ro_once(struct tess_sb *s, u64 dir_ino, u64 ino, u32 *got,
 		return tess_tok_acquire_once(0, s->fs_id, TESS_KEY_OPEN, ino,
 					     TESS_MODE_RO, NULL, got, seq,
 					     NULL);
-	tess_lock(s);
-	tess_tok_all_lock(s);
+	nofs = tess_rd_lock(s);
 	x->n = tess_fs_tok_prefetch_ro_open(s->fs, dir_ino, ino, x->type,
 					    x->ino, x->mode,
 					    TESS_TOK_PREFETCH);
-	tess_tok_all_unlock(s);
+	tok_filter_extras(s, x, TESS_MODE_RO);
 	tok_inflight_begin(s);
-	tess_unlock(s);
+	tess_rd_unlock(s, nofs);
 	err = tess_tok_acquire_with_once(0, s->fs_id, TESS_KEY_OPEN, ino,
 					 TESS_MODE_RO, x, got, seq);
-	tess_lock(s);
-	tok_install_extras_locked(s, x);
+	nofs = tess_rd_lock(s);
+	tok_install_extras_rd(s, x);
 	xn = x->n;
 	tok_inflight_end(s);
-	tess_unlock(s);
+	tess_rd_unlock(s, nofs);
 	tok_extras_added(s, x, xn);
 	kfree(x);
 	return err;
@@ -1125,14 +1268,14 @@ int tess_tok_get_or_ship(struct tess_sb *s, u64 dir, u32 mode, u32 *node)
 		err = tess_tok_acquire_ship(s->fs_id, TESS_KEY_INOOBJ, dir, mode,
 					    &got, &seq, NULL);
 	if (!err) {
+		unsigned int nofs = tess_rd_lock(s);
 		u32 held;
 
-		tess_lock(s);
 		held = tess_tok_granted_key(s, TESS_KEY_INOOBJ, dir, got, seq,
 					    tess_now_ms());
-		tess_fs_meta_tok_changed(s->fs, TESS_KEY_INOOBJ, dir, held);
+		tess_fs_meta_tok_grant_c(s->fs, TESS_KEY_INOOBJ, dir, held);
 		tok_inflight_end(s);
-		tess_unlock(s);
+		tess_rd_unlock(s, nofs);
 	} else {
 		tok_inflight_end(s);
 	}
@@ -1254,21 +1397,128 @@ int tess_tok_need(struct tess_sb *s, struct tess_tokset **tsp)
 	return tess_tok_need_key(s, tsp, key_type, ino, mode);
 }
 
+/* Pin a metadata token under shared s->meta_rwsem (falls back to write for barrier). */
+static int tok_pin_rd(struct tess_sb *s, const struct tess_tokent *e,
+		      unsigned int *nofsp)
+{
+	int b = tok_bucket_idx(e->key_type, e->ino);
+
+	if (b < 0)
+		return b;
+	if (tess_key_is_barrier(e->key_type, e->ino)) {
+		int err;
+
+		tess_rd_unlock(s, *nofsp);
+		tess_lock(s);
+		err = tok_pin(s, e);
+		tess_unlock(s);
+		*nofsp = tess_rd_lock(s);
+		return err;
+	}
+	for (;;) {
+		long ev;
+		int r;
+
+		if (READ_ONCE(s->expelled))
+			return -EIO;
+		if (READ_ONCE(s->withdrawn) &&
+		    (e->mode == TESS_MODE_XW || s->errors_shutdown))
+			return s->errors_shutdown ? -EIO : -EROFS;
+		r = tess_tok_pin_key(s, e->key_type, e->ino, e->mode, &ev);
+		if (r == TESS_TOK_PINNED) {
+			if (tess_key_is_meta(e->key_type)) {
+				u32 held = tess_tok_mode_key(s, e->key_type,
+							     e->ino);
+				tess_fs_meta_tok_grant_c(s->fs, e->key_type,
+							 e->ino, held);
+			}
+			return 0;
+		}
+		if (r < 0)
+			return r;
+		if (r == TESS_TOK_REVOKING) {
+			tess_rd_unlock(s, *nofsp);
+			tok_wait_b(s, b, ev);
+			*nofsp = tess_rd_lock(s);
+			continue;
+		}
+		r = tok_fetch_rd(s, e->key_type, e->ino, e->mode, nofsp);
+		if (r)
+			return r;
+	}
+}
+
+static int tess_tok_need_key_rd(struct tess_sb *s, struct tess_tokset **tsp,
+				u32 key_type, u64 ino, u32 mode,
+				unsigned int *nofsp)
+{
+	struct tess_tokset *ts = *tsp;
+	struct tess_tokent *e;
+	int i, j, c = 1, err;
+
+	if (!ts) {
+		ts = kzalloc(sizeof(*ts), GFP_NOFS);
+		if (ts) {
+			ts->task = current;
+			ts->since = jiffies;
+			spin_lock(&s->toksets_lock);
+			list_add(&ts->link, &s->toksets);
+			spin_unlock(&s->toksets_lock);
+		}
+		*tsp = ts;
+	}
+	for (i = 0; ts && i < ts->n; i++) {
+		c = tokent_cmp(&ts->e[i], key_type, ino);
+		if (c >= 0)
+			break;
+	}
+	if (!ts || (c && ts->n == TESS_TOKSET_MAX)) {
+		struct tess_tokent tmp = {
+			.ino = ino,
+			.key_type = key_type,
+			.mode = mode,
+		};
+
+		err = tok_pin_rd(s, &tmp, nofsp);
+		if (!err)
+			tess_tok_unpin_key(s, key_type, ino);
+		return err;
+	}
+	e = &ts->e[i];
+	if (c) {
+		memmove(e + 1, e, (ts->n - i) * sizeof(*e));
+		ts->n++;
+		*e = (struct tess_tokent){ .key_type = key_type, .ino = ino };
+	}
+	if (e->pinned) {
+		tess_tok_unpin_key(s, e->key_type, e->ino);
+		e->pinned = false;
+	}
+	e->mode = max_t(u8, e->mode, mode);
+	for (j = i + 1; j < ts->n; j++) {
+		if (ts->e[j].pinned) {
+			tess_tok_unpin_key(s, ts->e[j].key_type, ts->e[j].ino);
+			ts->e[j].pinned = false;
+		}
+	}
+	for (j = i; j < ts->n; j++) {
+		err = tok_pin_rd(s, &ts->e[j], nofsp);
+		if (err)
+			return err;
+		ts->e[j].pinned = true;
+	}
+	return 0;
+}
+
 int tess_tok_need_op(struct tess_sb *s, struct tess_op *op,
 		     struct tess_tokset **tsp, unsigned int *nofsp)
 {
 	u32 key_type, mode;
 	u64 ino;
-	int err;
 
 	if (!tess_op_want_tok(op, &key_type, &ino, &mode))
 		return -EIO;
-	tess_rd_unlock(s, *nofsp);
-	tess_lock(s);
-	err = tess_tok_need_key(s, tsp, key_type, ino, mode);
-	tess_unlock(s);
-	*nofsp = tess_rd_lock(s);
-	return err;
+	return tess_tok_need_key_rd(s, tsp, key_type, ino, mode, nofsp);
 }
 
 void tess_tokset_done(struct tess_sb *s, struct tess_tokset *ts)

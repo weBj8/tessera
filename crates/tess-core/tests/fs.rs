@@ -10485,3 +10485,81 @@ fn map_whole_subblock_tail_allocates_unwritten_without_zeroing() {
     assert!(rep.clean(), "{:?}", rep.problems);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+#[test]
+fn concurrent_tok_grant_and_probe_unlink_units() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    fs.set_locking(true);
+
+    // Barrier and NL must be rejected by concurrent grant helper.
+    assert!(
+        fs.tok_grant_concurrent(tess_core::fs::barrier_key(), tess_proto::types::Mode::Ro)
+            .is_err()
+    );
+    let rec_key = tess_proto::types::TokenKey::InodeRec { unit: 10 };
+    assert!(
+        fs.tok_grant_concurrent(rec_key, tess_proto::types::Mode::Nl)
+            .is_err()
+    );
+
+    // Concurrent grants upgrade monotonically and never downgrade Xw -> Ro.
+    fs.tok_grant_concurrent(rec_key, tess_proto::types::Mode::Ro)
+        .unwrap();
+    assert!(fs.locks_covers(&rec_key, tess_proto::types::Mode::Ro));
+    assert!(!fs.locks_covers(&rec_key, tess_proto::types::Mode::Xw));
+    fs.tok_grant_concurrent(rec_key, tess_proto::types::Mode::Xw)
+        .unwrap();
+    assert!(fs.locks_covers(&rec_key, tess_proto::types::Mode::Xw));
+    fs.tok_grant_concurrent(rec_key, tess_proto::types::Mode::Ro)
+        .unwrap();
+    assert!(fs.locks_covers(&rec_key, tess_proto::types::Mode::Xw));
+
+    // A revoking key is ignored by concurrent grants.
+    let rev_key = tess_proto::types::TokenKey::InodeRec { unit: 11 };
+    fs.tok_revoking(rev_key);
+    fs.tok_grant_concurrent(rev_key, tess_proto::types::Mode::Xw)
+        .unwrap();
+    assert!(!fs.locks_covers(&rev_key, tess_proto::types::Mode::Ro));
+
+    // Shared (&Fs) dir_unlink_units returns cached units without taking &mut Fs.
+    fs.tok_changed(tess_core::fs::barrier_key(), tess_proto::types::Mode::Ro)
+        .unwrap();
+    let dir_k = tess_proto::types::TokenKey::InodeObj { ino: 2 };
+    fs.tok_grant_concurrent(dir_k, tess_proto::types::Mode::Xw)
+        .unwrap();
+    let dir_rec = tess_proto::types::TokenKey::InodeRec { unit: 0 };
+    fs.tok_grant_concurrent(dir_rec, tess_proto::types::Mode::Xw)
+        .unwrap();
+    let f1 = drive(&mut fs, &mut d, |x| {
+        loop {
+            match x.create(
+                2,
+                b"a",
+                NewInode {
+                    mode: 0o100644,
+                    ..NewInode::default()
+                },
+                now(),
+            ) {
+                Err(FsError::NeedTok) => {
+                    let (k, m) = x.want_tok().unwrap();
+                    if k == tess_core::fs::barrier_key() {
+                        x.tok_changed(k, m).unwrap();
+                    } else {
+                        x.tok_grant_concurrent(k, m).unwrap();
+                    }
+                }
+                r => break r,
+            }
+        }
+    })
+    .unwrap()
+    .ino;
+    let fs_ref: &tess_core::fs::Fs = &fs;
+    let units = fs_ref.dir_unlink_units(2, f1, 16, |_| false);
+    assert!(!units.is_empty());
+    let empty = fs_ref.dir_unlink_units(2, f1, 16, |_| true);
+    assert!(empty.is_empty());
+}

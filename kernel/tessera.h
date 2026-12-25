@@ -792,6 +792,11 @@ struct tess_inode {
 	u64 unw_tail_blk;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
 	u32 iflags;
+	/* Fast no-xattr cache (§16.5): true when xattr_len == 0 && xattr_blk
+	 * is a hole, validated against InodeRec token generation and mode. */
+	bool no_xattr;
+	u64 xattr_unit;
+	unsigned long xattr_rec_base;
 	/* statCache (§11.2): InodeRec unit id and generations at which the
 	 * VFS inode's attributes and full-file Range(RO) were verified. */
 	u64 rec_unit;
@@ -1468,6 +1473,8 @@ struct posix_acl;
 extern const struct xattr_handler *const tess_xattr_handlers[];
 int tess_xattr_get(struct inode *inode, const char *name, void *buf,
 		   size_t size);
+bool tess_no_xattr_valid(struct inode *inode);
+void tess_no_xattr_clear(struct inode *inode);
 int tess_xattr_set(struct inode *inode, const char *name, const void *value,
 		   size_t size, int flags);
 ssize_t tess_listxattr(struct dentry *d, char *buf, size_t size);

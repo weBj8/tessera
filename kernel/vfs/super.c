@@ -38,6 +38,9 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->freed = false;
 	ti->dead = false;
 	ti->tmpfile = false;
+	ti->no_xattr = false;
+	ti->xattr_unit = 0;
+	ti->xattr_rec_base = 0;
 	ti->fmeta = 0;
 	spin_lock_init(&ti->open_lock);
 	INIT_HLIST_NODE(&ti->open_node);

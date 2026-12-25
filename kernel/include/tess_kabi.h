@@ -3333,6 +3333,21 @@ int32_t tess_fs_trim(struct tess_fs *f,
                      bool *done);
 
 /**
+ * Concurrent [`tess_fs_trim`] running on `&Fs` with caller-local `op` (§10.4, §11.2).
+ * Writes `1` to `*done` when no blocks remain at or past `from`, `0` otherwise.
+ *
+ * # Safety
+ * `f` live under shared or exclusive `meta_rwsem`; `op` live and owned by caller; `done` writable.
+ */
+int32_t tess_fs_trim_c(const struct tess_fs *f,
+                       struct tess_op *op,
+                       uint64_t ino,
+                       uint32_t expected_gen,
+                       uint64_t from,
+                       uint64_t budget,
+                       uint8_t *done);
+
+/**
  * Punch a hole over bytes `off..off + len`; dirty cached data of the
  * range must have been written back.
  *
@@ -3832,7 +3847,7 @@ void tess_fs_tok_granted_extra(struct tess_fs *f,
  * # Safety
  * `f` live; the three arrays writable for `n` elements.
  */
-uint32_t tess_fs_tok_prefetch(struct tess_fs *f,
+uint32_t tess_fs_tok_prefetch(const struct tess_fs *f,
                               uint32_t *key_type,
                               uint64_t *key_ino,
                               uint32_t *mode_out,
@@ -3844,9 +3859,9 @@ uint32_t tess_fs_tok_prefetch(struct tess_fs *f,
  * `TESS_KEY_INOREC` (`unit`) in `RO` (§9.3). Returns how many.
  *
  * # Safety
- * `f` live; the three arrays writable for `n` elements.
+ * `f` live under shared or exclusive `meta_rwsem`; the three arrays writable for `n` elements.
  */
-uint32_t tess_fs_tok_prefetch_ro_inorec(struct tess_fs *f,
+uint32_t tess_fs_tok_prefetch_ro_inorec(const struct tess_fs *f,
                                         uint64_t unit,
                                         uint32_t *key_type,
                                         uint64_t *key_ino,
@@ -3859,9 +3874,9 @@ uint32_t tess_fs_tok_prefetch_ro_inorec(struct tess_fs *f,
  * regular files' `Open` and `Range` keys. Returns how many.
  *
  * # Safety
- * `f` live; the three arrays writable for `n` elements.
+ * `f` live under shared or exclusive `meta_rwsem`; the three arrays writable for `n` elements.
  */
-uint32_t tess_fs_tok_prefetch_ro_open(struct tess_fs *f,
+uint32_t tess_fs_tok_prefetch_ro_open(const struct tess_fs *f,
                                       uint64_t dir,
                                       uint64_t ino,
                                       uint32_t *key_type,
@@ -3874,18 +3889,21 @@ uint32_t tess_fs_tok_prefetch_ro_open(struct tess_fs *f,
  * yet cached (`DirPrefetch`, §11.5; at most `n`). Returns how many.
  *
  * # Safety
- * `f` live; `out` writable for `n` elements.
+ * `f` live under shared or exclusive `meta_rwsem`; `out` writable for `n` elements.
  */
-uint32_t tess_fs_dir_uncached_inos(struct tess_fs *f, uint64_t dir, uint64_t *out, uint32_t n);
+uint32_t tess_fs_dir_uncached_inos(const struct tess_fs *f,
+                                   uint64_t dir,
+                                   uint64_t *out,
+                                   uint32_t n);
 
 /**
  * Up to `n` sibling regular-file inode numbers after `after_ino` in `dir`'s
  * cached entries for small-file sibling readahead (`DirPrefetch`, §11.5).
  *
  * # Safety
- * `f` live; `out` writable for `n` elements.
+ * `f` live under shared or exclusive `meta_rwsem`; `out` writable for `n` elements.
  */
-uint32_t tess_fs_dir_small_siblings(struct tess_fs *f,
+uint32_t tess_fs_dir_small_siblings(const struct tess_fs *f,
                                     uint64_t dir,
                                     uint64_t after_ino,
                                     uint64_t max_bytes,
@@ -4401,7 +4419,7 @@ uint8_t tess_fs_tok_stat_usable(const struct tess_fs *f, uint64_t ino, uint64_t 
  * # Safety
  * `f` must be live; `out_units` writable for `cap` elements.
  */
-uint32_t tess_fs_dir_unlink_ahead(struct tess_fs *f,
+uint32_t tess_fs_dir_unlink_ahead(const struct tess_fs *f,
                                   uint64_t dir,
                                   uint64_t victim_ino,
                                   uint64_t *out_units,
@@ -5177,6 +5195,18 @@ void tess_tb_end_revoke_range(struct tess_tok_bucket *b,
                               uint64_t *seq);
 
 /**
+ * Concurrent non-barrier metadata token grant/pin on `&Fs` (§11.2).
+ * Callable under shared `meta_rwsem` for `m != TESS_MODE_NL` and non-barrier keys.
+ *
+ * # Safety
+ * `f` must be live and read- or write-locked (`meta_rwsem`).
+ */
+int32_t tess_fs_meta_tok_grant_c(const struct tess_fs *f,
+                                 uint32_t key_type,
+                                 uint64_t ino,
+                                 uint32_t m);
+
+/**
  * Synchronize a metadata token grant/mode into `Fs`'s metadata lock table.
  *
  * # Safety
@@ -5363,6 +5393,18 @@ int32_t tess_fs_getattr_c(const struct tess_fs *f,
                           struct tess_op *op,
                           uint64_t ino,
                           struct tess_attr *out);
+
+/**
+ * Concurrent [`tess_fs_getattr_for_change`] running on `&Fs` with caller-local
+ * `op` (§10.4, §11.2).
+ *
+ * # Safety
+ * `f` live under shared or exclusive `meta_rwsem`; `op` live and owned by caller; `out` writable.
+ */
+int32_t tess_fs_getattr_for_change_c(const struct tess_fs *f,
+                                     struct tess_op *op,
+                                     uint64_t ino,
+                                     struct tess_attr *out);
 
 /**
  * Concurrent `&Fs` `lookup` (§11.2).
