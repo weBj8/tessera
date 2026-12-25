@@ -26,7 +26,7 @@ name = "node1"
 data = "10.0.0.1:1191"
 quorum = true
 manager = true
-version = "1.8.0"
+version = "1.8.1"
 level = 16
 pubkey = "…"
 
