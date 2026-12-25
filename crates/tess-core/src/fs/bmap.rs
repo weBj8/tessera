@@ -548,39 +548,72 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
 
     /// Prepare `ino` for mapping `logical` (`promote_inline`, `cow_path`, and
     /// target subblock count); `None` when an inline file is read without allocation.
+    /// May downgrade a subblock `Create::Whole` to `Create::Data` when the block
+    /// is not a tail fragment covered by `need_bytes`.
     #[inline(never)]
     fn bmap_prepare(
         &mut self,
         ino: u64,
         logical: u64,
-        create: Create,
+        create: &mut Create,
         need_bytes: u32,
     ) -> Result<Option<u16>, FsError> {
-        let alloc = create != Create::No;
+        let alloc = *create != Create::No;
         let dbs = self.geo.data_block_size();
         let d_sub = self.geo.data_block_sys_subs();
         let s_sub = self.geo.subs_per_block() as u16;
+        let tail_whole = *create == Create::Whole && need_bytes > 0 && u64::from(need_bytes) < dbs;
+        if tail_whole && !self.has_subblocks {
+            *create = Create::Data;
+        }
         let mut is_reg = false;
         if ino >= super::geo::sysino::FIRST_USER {
             let d0 = self.inode(ino)?;
             is_reg =
                 d0.mode & tess_format::inode::mode::S_IFMT == tess_format::inode::mode::S_IFREG;
+            if !is_reg && *create == Create::Whole && need_bytes > 0 && u64::from(need_bytes) < dbs
+            {
+                *create = Create::Data;
+            }
             if d0.flags & inode::iflags::INLINE_DATA != 0 {
                 if !alloc {
                     return Ok(None);
                 }
                 if is_reg {
-                    let want0 = if logical > 0
-                        || !self.has_subblocks
-                        || create != Create::Data
-                        || u64::from(need_bytes) >= dbs
+                    if *create == Create::Whole
+                        && need_bytes > 0
+                        && u64::from(need_bytes) < dbs
+                        && self.has_subblocks
                     {
-                        d_sub
+                        if logical == 0 && d0.size <= u64::from(need_bytes) {
+                            if let Some((_, saved_size)) = self.clear_inline_file(ino)? {
+                                let mut d2 = self.inode(ino)?;
+                                d2.size = saved_size;
+                                self.put_inode(ino, &d2)?;
+                            }
+                        } else {
+                            *create = Create::Data;
+                            let bytes = u64::from(need_bytes.max(1)).max(d0.size);
+                            let want0 = if logical > 0 {
+                                d_sub
+                            } else {
+                                self.tail_want_nsub(bytes)
+                            };
+                            self.promote_inline(ino, want0)?;
+                        }
                     } else {
-                        let bytes = u64::from(need_bytes.max(1)).max(d0.size);
-                        self.tail_want_nsub(bytes)
-                    };
-                    self.promote_inline(ino, want0)?;
+                        let want0 = if logical > 0
+                            || !self.has_subblocks
+                            || *create != Create::Data
+                            || u64::from(need_bytes) >= dbs
+                        {
+                            d_sub
+                        } else {
+                            let bytes = u64::from(need_bytes.max(1)).max(d0.size);
+                            self.tail_want_nsub(bytes)
+                        };
+                        self.promote_inline(ino, want0)?;
+                    }
                 }
             }
         }
@@ -590,7 +623,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 ino,
                 logical,
                 matches!(
-                    create,
+                    *create,
                     Create::Data | Create::Meta | Create::Whole | Create::Piece
                 ),
             )?;
@@ -598,9 +631,32 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         if !is_reg {
             return Ok(Some(s_sub));
         }
-        let want_nsub = if !alloc
+        let want_nsub = if *create == Create::Whole
+            && need_bytes > 0
+            && u64::from(need_bytes) < dbs
+            && self.has_subblocks
+        {
+            let d_cur = self.inode(ino)?;
+            let is_tail = d_cur.size <= (logical + 1).saturating_mul(dbs)
+                && self.next_mapped(ino, logical + 1)?.is_none();
+            let cur_in_blk = if d_cur.size > logical.saturating_mul(dbs) {
+                (d_cur.size - logical * dbs).min(dbs)
+            } else {
+                0
+            };
+            if is_tail && cur_in_blk <= u64::from(need_bytes) {
+                self.tail_want_nsub(u64::from(need_bytes).max(1))
+            } else {
+                *create = Create::Data;
+                if !is_tail {
+                    d_sub
+                } else {
+                    self.tail_want_nsub(u64::from(need_bytes.max(1)).max(cur_in_blk))
+                }
+            }
+        } else if !alloc
             || !self.has_subblocks
-            || !matches!(create, Create::Data | Create::Piece)
+            || !matches!(*create, Create::Data | Create::Piece)
             || u64::from(need_bytes) >= dbs
         {
             d_sub
@@ -777,7 +833,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         create: Create,
     ) -> Result<(Mapped, u16), FsError> {
         let mut added_nsub = 0u16;
-        if ptr.nsub < want_nsub {
+        if ptr.nsub < want_nsub && create != Create::Meta {
             let (q, delta) = self.grow_data_ptr(ino, at, &ptr, logical, want_nsub, create)?;
             ptr = q;
             added_nsub = delta;
@@ -812,7 +868,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             }
         }
         let unwritten = ptr.flags & ptr_flags::UNWRITTEN != 0;
-        if unwritten && create == Create::Whole {
+        if unwritten && create == Create::Whole && ptr.nsub <= want_nsub {
             // Stays unwritten until the caller's write is done.
             return Ok((
                 Mapped {
@@ -824,10 +880,10 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 added_nsub,
             ));
         }
-        if unwritten && matches!(create, Create::Data | Create::Meta) {
+        if unwritten && matches!(create, Create::Data | Create::Meta | Create::Whole) {
             // First write into a preallocated block: it becomes a
             // fresh one (zeroed, then written by the caller).
-            if create == Create::Data {
+            if matches!(create, Create::Data | Create::Whole) {
                 self.zero_data(ino, logical, &ptr)?;
             }
             ptr.flags &= !ptr_flags::UNWRITTEN;
@@ -904,14 +960,14 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         &mut self,
         ino: u64,
         logical: u64,
-        create: Create,
+        mut create: Create,
         need_bytes: u32,
     ) -> Result<Option<Mapped>, FsError> {
         let alloc = create != Create::No;
         let want_nsub = if !alloc && ino < super::geo::sysino::FIRST_USER {
             self.geo.subs_per_block() as u16
         } else {
-            let Some(w) = self.bmap_prepare(ino, logical, create, need_bytes)? else {
+            let Some(w) = self.bmap_prepare(ino, logical, &mut create, need_bytes)? else {
                 return Ok(None);
             };
             w

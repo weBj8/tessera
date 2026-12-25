@@ -10335,3 +10335,153 @@ fn write_cache_subblock_new_overwrite_and_crash_replay_preserves_siblings() {
     assert!(rep.clean(), "{:?}", rep.problems);
     drive(&mut fs3, &mut d, |x| x.unmount(now())).unwrap();
 }
+
+/// Retiring a tight subblock fragment HAWC piece (`new_block = true,
+/// zero_rest = false`) must not force the next commit full (`FlushData`),
+/// because replay writes only the fragment's exact bytes (§8.6).
+#[test]
+fn write_cache_subblock_retire_stays_lazy() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+    fs.set_lazy_home(true);
+
+    // Establish an initial full commit and checkpoint so the tiny test
+    // journal has lazy room (same setup as `lazy_groups_replay_*`).
+    let fa = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+    fs.checkpoint().unwrap();
+    d.pump(&mut fs);
+
+    let data_a = vec![0xAAu8; 4096];
+    let pa = drive(&mut fs, &mut d, |x| x.log_data(fa, 0, &data_a))
+        .unwrap()
+        .expect("subblock piece logged");
+    assert!(pa.new_block && !pa.zero_rest);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            fa,
+            SetAttr {
+                size: Some(4096),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let mut c = fs.sync_begin(false).unwrap().expect("lazy commit");
+    while let Some(io) = c.pop_io() {
+        assert!(!matches!(io, IoReq::FlushData), "unexpected full FlushData");
+        assert!(d.exec(io).is_none());
+    }
+    fs.sync_end(&c, true);
+
+    // Write piece A home and retire it.
+    d.exec(IoReq::Write {
+        loc: pa.loc,
+        data: data_a,
+        alt: pa.alt,
+    });
+    fs.data_retired(pa.id);
+
+    // Next file's HAWC commit must remain lazy (no FlushData!).
+    let fb = create(&mut fs, &mut d, ROOT, "b", mode::S_IFREG).unwrap();
+    let data_b = vec![0xBBu8; 16_384];
+    let pb = drive(&mut fs, &mut d, |x| x.log_data(fb, 0, &data_b))
+        .unwrap()
+        .expect("second subblock piece logged");
+    assert!(pb.new_block && !pb.zero_rest);
+    let mut c2 = fs.sync_begin(false).unwrap().expect("second lazy commit");
+    while let Some(io) = c2.pop_io() {
+        assert!(
+            !matches!(io, IoReq::FlushData),
+            "retiring a zero_rest=false subblock piece must not force FlushData"
+        );
+        assert!(d.exec(io).is_none());
+    }
+    fs.sync_end(&c2, true);
+}
+
+/// Mapping a tail subblock fragment with `Create::Whole` (`need_bytes < bs`)
+/// allocates a tight `UNWRITTEN` subblock fragment concurrently without
+/// `IoReq::Zero` or `NeedExcl`, and `written` clears `UNWRITTEN` in place
+/// preserving the tight fragment size (§11.4).
+#[test]
+fn map_whole_subblock_tail_allocates_unwritten_without_zeroing() {
+    use tess_core::fs::bmap::Create;
+
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    let f = create(&mut fs, &mut d, ROOT, "small", mode::S_IFREG).unwrap();
+    sync(&mut fs, &mut d);
+
+    // Concurrent map with Create::Whole and need_bytes = 16 KiB on a new
+    // INLINE_DATA file: must NOT return NeedExcl and must emit NO IoReq::Zero.
+    let mut op = tess_core::fs::OpCtx::new();
+    let mapped = loop {
+        match fs.map_copies_bytes_concurrent_gen(&mut op, f, 0, 0, 16_384, Create::Whole) {
+            Ok((m, need_excl)) => {
+                assert!(!need_excl, "tail Create::Whole must stay concurrent");
+                while let Some(io) = op.pop_io() {
+                    assert!(
+                        !matches!(io, IoReq::Zero { .. }),
+                        "tail Create::Whole must not synchronously zero"
+                    );
+                    assert!(d.exec(io).is_none());
+                }
+                break m.expect("mapped");
+            }
+            Err(FsError::Need) => {
+                while let Some((rd, io)) = fs.read_begin_concurrent(&mut op) {
+                    let (_, data) = d.exec(io).expect("read data");
+                    fs.read_end_concurrent(rd, Some(&data));
+                }
+                while let Some(io) = op.pop_io() {
+                    assert!(d.exec(io).is_none());
+                }
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    };
+    let (loc, alt, blen, unwritten) = mapped;
+    assert_eq!(blen, 16_384, "expected tight 16 KiB subblock fragment");
+    assert!(unwritten, "expected UNWRITTEN flag set");
+
+    // Write the 16 KiB payload directly, then clear UNWRITTEN via `written`.
+    let payload = vec![0x5Au8; 16_384];
+    d.exec(IoReq::Write {
+        loc,
+        data: payload.clone(),
+        alt,
+    });
+    drive(&mut fs, &mut d, |x| x.written(f, 0)).unwrap();
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(16_384),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+
+    // Verify `written` preserved the tight 16 KiB fragment (32 x 512B sectors)
+    // and did not grow it to 64 KiB, and data reads back cleanly.
+    let st = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert_eq!(st.size, 16_384);
+    assert_eq!(st.blocks, 16_384 / 512);
+    assert_eq!(read_file(&mut fs, &mut d, f), payload);
+
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}

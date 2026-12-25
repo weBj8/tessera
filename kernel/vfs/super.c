@@ -48,6 +48,8 @@ static struct inode *tess_alloc_inode(struct super_block *sb)
 	ti->range_ro_cached = false;
 	ti->range_ro_draining = false;
 	atomic_set(&ti->range_ro_refs, 0);
+	atomic_set(&ti->unw_tail_busy, 0);
+	ti->unw_tail_blk = U64_MAX;
 	ti->iflags = 0;
 	ti->rec_unit = 0;
 	atomic_long_set(&ti->local_attr_gen, 0);
@@ -527,6 +529,7 @@ static void tess_put_super(struct super_block *sb)
 	struct tess_sb *s = TESS_SB(sb);
 	int err;
 
+	flush_workqueue(tm.wb_wq);
 	flush_work(&s->ioend_work);
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
@@ -878,8 +881,11 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&s->data_wq);
 	spin_lock_init(&s->ioend_lock);
 	INIT_LIST_HEAD(&s->ioends);
+	INIT_LIST_HEAD(&s->tail_ioends);
 	INIT_WORK(&s->ioend_work, tess_ioend_work);
 	atomic_set(&s->ioend_blocks, 0);
+	atomic_set(&s->wb_inflight, 0);
+	init_waitqueue_head(&s->wb_wq);
 	atomic_set(&s->ra_dir_active, 0);
 	atomic_long_set(&s->rec_all, 1);
 	atomic_long_set(&s->obj_all, 1);
@@ -1209,6 +1215,7 @@ static void tess_kill_sb(struct super_block *sb)
 	/* NULL if put_super ran and freed it. */
 	s = TESS_SB(sb);
 	if (s) {
+		flush_workqueue(tm.wb_wq);
 		WRITE_ONCE(s->mounted, false);
 		cancel_delayed_work_sync(&s->sync_work);
 		cancel_work_sync(&s->commit_work);

@@ -105,10 +105,12 @@ pub struct Journal {
     freed: bool,
     /// A lazy group did not fit: the next one flushes every disk.
     force_full: bool,
-    /// Unretired pieces allocated into holes (`id -> (ino, logical)`):
-    /// retiring one forces the next group full so its retirement is logged
-    /// before any later write to the rest of the block can omit it.
-    new_blocks: BTreeMap<u64, (u64, u64)>,
+    /// Unretired pieces allocated into holes (`id -> (ino, logical, zero_rest)`):
+    /// blocks concurrent second pieces on `(ino, logical)`, and retiring a
+    /// `zero_rest` (`PIECE_NEW_BLOCK`) piece forces the next group full so its
+    /// retirement is logged before any later write to the rest of the block can
+    /// omit it.
+    new_blocks: BTreeMap<u64, (u64, u64, bool)>,
     /// Physiological logical redo (`UnitPatch`) enabled (`INCOMPAT_LOGICAL_LOG`, §8.1).
     logical_log: bool,
     /// Feature level 15+ `MoveIntent` journal records enabled (§7.9, §18.4).
@@ -286,7 +288,8 @@ impl Journal {
     /// Log `p` in the next group (§8.6).
     pub fn stage(&mut self, p: Piece) {
         if p.new_block {
-            self.new_blocks.insert(p.id, (p.ino, p.logical));
+            self.new_blocks
+                .insert(p.id, (p.ino, p.logical, p.zero_rest));
         }
         self.staged.push(p);
     }
@@ -295,7 +298,7 @@ impl Journal {
     pub fn has_new_block(&self, ino: u64, logical: u64) -> bool {
         self.new_blocks
             .values()
-            .any(|&(i, b)| i == ino && b == logical)
+            .any(|&(i, b, _)| i == ino && b == logical)
     }
 
     /// Bytes of file data staged or logged and not home yet.
@@ -314,7 +317,9 @@ impl Journal {
     /// retirement, and its tail moves past the groups all of whose pieces
     /// are home.
     pub fn retire(&mut self, id: u64) {
-        if self.new_blocks.remove(&id).is_some() {
+        if let Some((_, _, zero_rest)) = self.new_blocks.remove(&id)
+            && zero_rest
+        {
             self.force_full = true;
         }
         for g in self.open.iter_mut() {

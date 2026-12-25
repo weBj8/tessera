@@ -621,13 +621,18 @@ struct tess_sb {
 	atomic_t data_retires;
 	atomic_t data_commits;		/* commits that may have made pieces durable */
 	wait_queue_head_t data_wq;
-	/* Completed UNWRITTEN writeback groups waiting for a data flush
-	 * before clearing UNWRITTEN (§8.2, §11.4). */
+	/* Completed UNWRITTEN writeback groups and tail subblocks waiting for
+	 * a data flush before clearing UNWRITTEN (§8.2, §11.4). */
 	spinlock_t ioend_lock;
 	struct list_head ioends;
+	struct list_head tail_ioends;
 	struct work_struct ioend_work;
 	atomic_t ioend_blocks;
 	wait_queue_head_t ioend_wq;
+	/* Mount-wide in-flight writeback batches across async WB_SYNC_NONE
+	 * passes (§11.4). */
+	atomic_t wb_inflight;
+	wait_queue_head_t wb_wq;
 	bool meta_trace;		/* trace_meta applied to this mount */
 	/* Token requests to the server in flight (a revoke of a key this
 	 * node does not hold says whether it may still get it). */
@@ -781,6 +786,10 @@ struct tess_inode {
 	bool range_ro_cached;
 	bool range_ro_draining;
 	atomic_t range_ro_refs;
+	/* In-flight UNWRITTEN tail subblock writeback (§11.4): modifying maps
+	 * of `unw_tail_blk` wait on s->ioend_wq until cleared. */
+	atomic_t unw_tail_busy;
+	u64 unw_tail_blk;
 	/* chattr flags (TESS_IFL_*) as last read from the core. */
 	u32 iflags;
 	/* statCache (§11.2): InodeRec unit id and generations at which the
