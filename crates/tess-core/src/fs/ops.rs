@@ -33,6 +33,21 @@ pub const DESC_SLOT_B: u64 = 512 * 1024;
 /// `(logical_block, loc, byte_len, unwritten, inline)` returned by [`Fs::extents_bytes`].
 pub type ByteExtent = (u64, Loc, u64, bool, bool);
 
+/// Result of [`Fs::log_data`] / [`Fs::log_data_gen`] (§8.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedPiece {
+    pub id: u64,
+    pub loc: Loc,
+    pub alt: Alts,
+    /// True when this piece allocated a new block or subblock fragment into a
+    /// hole (callers block concurrent reads/writes/grows on the same block
+    /// until this piece is written home and invalidate cached `st_blocks`).
+    pub new_block: bool,
+    /// True when a full 64 KiB block was allocated and home write / replay
+    /// must zero-pad the rest of the block around `data` (`PIECE_NEW_BLOCK`).
+    pub zero_rest: bool,
+}
+
 use super::opctx::ReadPart;
 
 /// How queued reads fill the cache.
@@ -7947,13 +7962,13 @@ impl<L: LockBackend> Fs<L> {
     /// (an unwritten block, a block shared with a snapshot, or logged data
     /// already holding a quarter of the journal). Holes allocate a fresh
     /// block (`new_block` true: the home write zeroes the rest of the block).
-    /// Returns `(id, loc, alt, new_block)`.
+    /// Returns [`LoggedPiece`] when logged, or `None` to write home as usual.
     pub fn log_data(
         &mut self,
         ino: u64,
         pos: u64,
         data: &[u8],
-    ) -> Result<Option<(u64, Loc, Alts, bool)>, FsError> {
+    ) -> Result<Option<LoggedPiece>, FsError> {
         self.log_data_gen(ino, 0, pos, data)
     }
 
@@ -7964,10 +7979,14 @@ impl<L: LockBackend> Fs<L> {
         expected_gen: u32,
         pos: u64,
         data: &[u8],
-    ) -> Result<Option<(u64, Loc, Alts, bool)>, FsError> {
+    ) -> Result<Option<LoggedPiece>, FsError> {
         self.ready()?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
-        let (bs, sub) = (geo.data_block_size(), geo.sub_size());
+        let (bs, sys_bs, sub) = (
+            geo.data_block_size(),
+            geo.block_size() as u64,
+            geo.sub_size(),
+        );
         let (logical, off, len) = (pos / bs, pos % bs, data.len() as u64);
         if len == 0 || off + len > bs || !off.is_multiple_of(sub) || !len.is_multiple_of(sub) {
             return Err(FsError::Inval);
@@ -7982,29 +8001,70 @@ impl<L: LockBackend> Fs<L> {
                 return Err(FsError::Inval);
             }
             if d.flags & inode::iflags::INLINE_DATA != 0 {
-                return Ok(None);
+                if logical != 0 || off != 0 || len > sys_bs || d.size > len {
+                    return Ok(None);
+                }
+                if let Some((_, saved_size)) = c.clear_inline_file(ino)? {
+                    let mut d2 = c.inode(ino)?;
+                    d2.size = saved_size;
+                    c.put_inode(ino, &d2)?;
+                }
             }
             let s_sub = c.geo.subs_per_block();
             match c.bmap(ino, logical, Create::No)? {
-                Some(m)
-                    if m.unwritten || c.shared(ino, &m.ptr)? || u32::from(m.ptr.nsub) < s_sub =>
-                {
-                    Ok(None)
+                Some(m) => {
+                    if m.unwritten
+                        || c.shared(ino, &m.ptr)?
+                        || off + len > u64::from(m.ptr.nsub) * sub
+                    {
+                        Ok(None)
+                    } else {
+                        let m = c
+                            .bmap_bytes(ino, logical, Create::Data, (off + len) as u32)?
+                            .ok_or(FsError::Io)?;
+                        let (l, a) = c.locs(&m.ptr)?;
+                        Ok(Some((l, a, false, false)))
+                    }
                 }
-                Some(_) => {
-                    let m = c.bmap(ino, logical, Create::Data)?.ok_or(FsError::Io)?;
-                    let (l, a) = c.locs(&m.ptr)?;
-                    Ok(Some((l, a, false)))
-                }
-                None if c.has_subblocks => Ok(None),
-                None => {
+                None if !c.has_subblocks => {
+                    if bs != sys_bs {
+                        return Ok(None);
+                    }
                     let m = c.bmap(ino, logical, Create::Piece)?.ok_or(FsError::Io)?;
                     let (l, a) = c.locs(&m.ptr)?;
-                    Ok(Some((l, a, true)))
+                    Ok(Some((l, a, true, true)))
+                }
+                None => {
+                    let d_cur = c.inode(ino)?;
+                    let is_tail = d_cur.size <= (logical + 1).saturating_mul(bs)
+                        && c.next_mapped(ino, logical + 1)?.is_none();
+                    if is_tail
+                        && off == 0
+                        && len <= sys_bs
+                        && d_cur.size <= logical.saturating_mul(bs) + len
+                    {
+                        let m = c
+                            .bmap_bytes(ino, logical, Create::Piece, len as u32)?
+                            .ok_or(FsError::Io)?;
+                        if u64::from(m.ptr.nsub) * sub != len {
+                            return Err(FsError::Corrupt);
+                        }
+                        let (l, a) = c.locs(&m.ptr)?;
+                        Ok(Some((l, a, true, false)))
+                    } else if !is_tail && bs == sys_bs {
+                        let m = c.bmap(ino, logical, Create::Piece)?.ok_or(FsError::Io)?;
+                        if u32::from(m.ptr.nsub) != s_sub {
+                            return Err(FsError::Corrupt);
+                        }
+                        let (l, a) = c.locs(&m.ptr)?;
+                        Ok(Some((l, a, true, true)))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
         })?;
-        let Some((loc, alt, new_block)) = mapped else {
+        let Some((loc, alt, new_block, zero_rest)) = mapped else {
             return Ok(None);
         };
         if !new_block && !alt.is_none() {
@@ -8025,8 +8085,15 @@ impl<L: LockBackend> Fs<L> {
             logical,
             data: buf,
             new_block,
+            zero_rest,
         });
-        Ok(Some((id, loc, alt, new_block)))
+        Ok(Some(LoggedPiece {
+            id,
+            loc,
+            alt,
+            new_block,
+            zero_rest,
+        }))
     }
 
     /// Pieces the write cache logged are home but their retirement is

@@ -2530,7 +2530,9 @@ bool tess_fs_file_ship(const struct tess_fs *f);
  * §8.6). `*id` 0: not logged (write it the usual way). Else the data is
  * durable once the next `tess_fs_sync` returns; the caller writes it to
  * `*loc` (every copy; the whole block zero-padded around `data` when
- * `*new_block` is true) after that, then calls `tess_fs_data_retired`.
+ * `*zero_rest` is non-zero) after that, then calls `tess_fs_data_retired`.
+ * `*new_block` is non-zero when a new block or subblock fragment was
+ * allocated into a hole.
  *
  * # Safety
  * `f` must be live; `data` readable for `len` bytes; outputs writable.
@@ -2543,7 +2545,8 @@ int32_t tess_fs_log_data(struct tess_fs *f,
                          size_t len,
                          struct tess_loc *loc,
                          uint64_t *id,
-                         bool *new_block);
+                         uint8_t *new_block,
+                         uint8_t *zero_rest);
 
 /**
  * Whether piece `id` (`tess_fs_log_data`) may be written home now

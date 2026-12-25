@@ -46,8 +46,8 @@ pub use alloc::TrimSpan;
 pub use names::{MAX_LINKS, MAX_SYMLINK, NewLink, Renamed, rename_flags};
 pub use opctx::{DirDedupTag, OpCtx, OpRead};
 pub use ops::{
-    Attr, BULK_MAP_BLOCKS, ByteExtent, CommitIo, DirEntryOut, Fs, IoReq, MountDisk, MoveItem,
-    MoveSel, NewDisk, NewInode, ReadEnd, SetAttr, StatFs, barrier_key, move_how,
+    Attr, BULK_MAP_BLOCKS, ByteExtent, CommitIo, DirEntryOut, Fs, IoReq, LoggedPiece, MountDisk,
+    MoveItem, MoveSel, NewDisk, NewInode, ReadEnd, SetAttr, StatFs, barrier_key, move_how,
 };
 
 use alloc::AllocState;

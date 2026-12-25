@@ -129,7 +129,13 @@ pub struct Piece {
     pub ino: u64,
     pub logical: u64,
     pub data: Vec<u8>,
+    /// True when this piece allocated a new block or subblock fragment into a
+    /// hole (blocks concurrent second pieces on `(ino, logical)` and forces a
+    /// full commit upon retirement).
     pub new_block: bool,
+    /// True when a full 64 KiB block was allocated and home write / replay
+    /// must zero-pad the rest of the block around `data` (`PIECE_NEW_BLOCK`).
+    pub zero_rest: bool,
 }
 
 /// A commit group whose logged pieces are not all home.
@@ -1042,7 +1048,7 @@ impl Journal {
                 addr: geo.addr_of(p.loc.disk, p.loc.off)?,
                 alt,
                 ino: p.ino,
-                logical: if p.new_block {
+                logical: if p.zero_rest {
                     p.logical | PIECE_NEW_BLOCK
                 } else {
                     p.logical

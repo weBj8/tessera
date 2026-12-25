@@ -2592,11 +2592,14 @@ pub unsafe extern "C" fn tess_fs_file_ship(f: *const tess_fs) -> bool {
 /// §8.6). `*id` 0: not logged (write it the usual way). Else the data is
 /// durable once the next `tess_fs_sync` returns; the caller writes it to
 /// `*loc` (every copy; the whole block zero-padded around `data` when
-/// `*new_block` is true) after that, then calls `tess_fs_data_retired`.
+/// `*zero_rest` is non-zero) after that, then calls `tess_fs_data_retired`.
+/// `*new_block` is non-zero when a new block or subblock fragment was
+/// allocated into a hole.
 ///
 /// # Safety
 /// `f` must be live; `data` readable for `len` bytes; outputs writable.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_fs_log_data(
     f: *mut tess_fs,
     ino: u64,
@@ -2606,7 +2609,8 @@ pub unsafe extern "C" fn tess_fs_log_data(
     len: usize,
     loc: *mut tess_loc,
     id: *mut u64,
-    new_block: *mut bool,
+    new_block: *mut u8,
+    zero_rest: *mut u8,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
@@ -2623,12 +2627,21 @@ pub unsafe extern "C" fn tess_fs_log_data(
             .map(|m| (m, bs))
     });
     result(r, |(m, bs)| {
-        let (n, l, a, nb) =
-            m.unwrap_or((0, Loc::new(0, 0), tess_core::fs::cache::Alts::NONE, false));
+        let (n, l, a, nb, zr) = match m {
+            Some(p) => (p.id, p.loc, p.alt, p.new_block, p.zero_rest),
+            None => (
+                0,
+                Loc::new(0, 0),
+                tess_core::fs::cache::Alts::NONE,
+                false,
+                false,
+            ),
+        };
         // SAFETY: caller contract.
         unsafe {
             put(id, n);
-            put(new_block, nb);
+            put(new_block, u8::from(nb));
+            put(zero_rest, u8::from(zr));
             put(
                 loc,
                 tess_loc {

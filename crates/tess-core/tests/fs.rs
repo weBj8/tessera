@@ -5106,9 +5106,10 @@ fn an_unlocked_commit_is_lazy_unless_full() {
     d.pump(&mut fs);
     for (name, full) in [("a", false), ("b", true), ("c", false)] {
         create(&mut fs, &mut d, ROOT, name, mode::S_IFREG).unwrap();
-        let (p, _, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[7u8; 4096]))
+        let lp = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[7u8; 4096]))
             .unwrap()
             .unwrap();
+        let p = lp.id;
         let mut c = fs.sync_begin(full).unwrap().expect("dirty");
         let ios: Vec<IoReq> = core::iter::from_fn(|| c.pop_io()).collect();
         if full {
@@ -5393,12 +5394,13 @@ fn logged_data_replay(lazy: bool) {
         .unwrap(),
         None
     );
-    let (hid, hloc, halt, hnew) = drive(&mut fs, &mut d, |x| {
+    let hp = drive(&mut fs, &mut d, |x| {
         x.log_data(f, 8 * bs as u64 + 4096, &[2u8; 4096])
     })
     .unwrap()
     .expect("hole logged");
-    assert!(hnew);
+    let (hid, hloc, halt, hnew) = (hp.id, hp.loc, hp.alt, hp.new_block);
+    assert!(hnew && hp.zero_rest);
     // While unretired, a second piece in the same new block falls back.
     assert_eq!(
         drive(&mut fs, &mut d, |x| x.log_data(
@@ -5420,12 +5422,13 @@ fn logged_data_replay(lazy: bool) {
         )
     })
     .unwrap();
-    let (_, loc, alt, ow_new) = drive(&mut fs, &mut d, |x| {
+    let owp = drive(&mut fs, &mut d, |x| {
         x.log_data(f, bs as u64 + 4096, &[7u8; 4096])
     })
     .unwrap()
     .expect("logged");
-    assert!(!ow_new);
+    let (loc, alt, ow_new) = (owp.loc, owp.alt, owp.new_block);
+    assert!(!ow_new && !owp.zero_rest);
     assert_eq!(alt.iter().count(), 1);
     sync(&mut fs, &mut d);
     // A later group with metadata only, the pieces still not home.
@@ -5456,12 +5459,13 @@ fn logged_data_replay(lazy: bool) {
     // Retiring a hole-allocating piece forces the next group full so a later
     // write into the rest of that block is never zeroed out on replay.
     fs2.set_lazy_home(lazy);
-    let (hid2, hloc2, halt2, hnew2) = drive(&mut fs2, &mut d, |x| {
+    let hp2 = drive(&mut fs2, &mut d, |x| {
         x.log_data(f, 7 * bs as u64, &[6u8; 4096])
     })
     .unwrap()
     .expect("hole 7 logged");
-    assert!(hnew2);
+    let (hid2, hloc2, halt2, hnew2) = (hp2.id, hp2.loc, hp2.alt, hp2.new_block);
+    assert!(hnew2 && hp2.zero_rest);
     let _ = hid;
     sync(&mut fs2, &mut d);
     let mut full_blk = vec![0u8; bs];
@@ -5513,9 +5517,10 @@ fn journal_keeps_pages(lazy: bool) {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; bs]);
     sync(&mut fs, &mut d);
-    let (pid, _, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[4u8; 4096]))
+    let pid = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[4u8; 4096]))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .id;
     sync(&mut fs, &mut d);
     let mut drained = false;
     for i in 0..10_000 {
@@ -5564,12 +5569,14 @@ fn retired_pieces(lazy: bool) {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; 2 * bs]);
     sync(&mut fs, &mut d);
-    let (a, la, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
+    let pa = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
         .unwrap()
         .unwrap();
-    let (_, lb, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, bs as u64, &[6u8; 4096]))
+    let (a, la) = (pa.id, pa.loc);
+    let lb = drive(&mut fs, &mut d, |x| x.log_data(f, bs as u64, &[6u8; 4096]))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .loc;
     assert_eq!(fs.piece_durable(a), Some(false));
     sync(&mut fs, &mut d);
     assert_eq!(fs.piece_durable(a), Some(true));
@@ -5641,9 +5648,10 @@ fn pieces_of_a_running_commit_wait_for_it() {
     let f = create(&mut fs, &mut d, ROOT, "f", mode::S_IFREG).unwrap();
     write_file(&mut fs, &mut d, f, &vec![1u8; bs]);
     sync(&mut fs, &mut d);
-    let (a, _, _, _) = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
+    let a = drive(&mut fs, &mut d, |x| x.log_data(f, 0, &[5u8; 4096]))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .id;
     let mut c = fs.sync_begin(true).unwrap().expect("staged");
     assert_eq!(fs.piece_durable(a), Some(false));
     while let Some(r) = c.pop_io() {
@@ -10212,4 +10220,118 @@ fn trim_scans_free_blocks_respects_quarantine_and_blocks_local_alloc() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+}
+
+/// Write cache (HAWC, §8.6) with `SUBBLOCKS` active:
+/// - New `INLINE_DATA` small files (`size == 0` or overwritten) promote and
+///   allocate tight subblock tail fragments logged as exact-length pieces
+///   (`new_block = true, zero_rest = false`).
+/// - Crash replay writes ONLY the fragment's bytes without clobbering sibling
+///   subblocks sharing the same 64 KiB physical block.
+/// - In-place overwrites inside an existing subblock fragment are logged too
+///   (`new_block = false, zero_rest = false`), while writes extending past the
+///   fragment fall back (`None`).
+#[test]
+fn write_cache_subblock_new_overwrite_and_crash_replay_preserves_siblings() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+
+    // 1. Sibling file A (4 KiB subblock fragment) written and committed first.
+    let fa = create(&mut fs, &mut d, ROOT, "sib_a", mode::S_IFREG | 0o644).unwrap();
+    let data_a = vec![0xA1u8; 4096];
+    let pa = drive(&mut fs, &mut d, |x| x.log_data(fa, 0, &data_a))
+        .unwrap()
+        .expect("new inline file 4K logged via HAWC subblock fragment");
+    assert!(pa.new_block);
+    assert!(!pa.zero_rest);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            fa,
+            SetAttr {
+                size: Some(4096),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+    // Write A home and retire it.
+    d.exec(IoReq::Write {
+        loc: pa.loc,
+        data: data_a.clone(),
+        alt: pa.alt,
+    });
+    fs.data_retired(pa.id);
+    sync(&mut fs, &mut d);
+
+    // 2. Sibling file B (12 KiB subblock fragment) packs into the SAME 64 KiB
+    // physical block right next to A; commit journal WITHOUT writing B home.
+    let fb = create(&mut fs, &mut d, ROOT, "sib_b", mode::S_IFREG | 0o644).unwrap();
+    let data_b = vec![0xB2u8; 12_288];
+    let pb = drive(&mut fs, &mut d, |x| x.log_data(fb, 0, &data_b))
+        .unwrap()
+        .expect("new inline file 12K logged via HAWC subblock fragment");
+    assert!(pb.new_block);
+    assert!(!pb.zero_rest);
+    assert_eq!(
+        pa.loc.disk, pb.loc.disk,
+        "expected sibling fragments on same disk"
+    );
+    assert_eq!(
+        pa.loc.off / 65_536,
+        pb.loc.off / 65_536,
+        "expected B to pack into sibling subblocks of A's 64 KiB block"
+    );
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            fb,
+            SetAttr {
+                size: Some(12_288),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    sync(&mut fs, &mut d);
+
+    // Crash BEFORE B is written home: replay must write B's exact 12 KiB
+    // without touching A's sibling 4 KiB subblocks!
+    drop(fs);
+    let mut fs2 = d.mount(id, 0);
+    assert_eq!(read_file(&mut fs2, &mut d, fa), data_a);
+    assert_eq!(read_file(&mut fs2, &mut d, fb), data_b);
+
+    // 3. In-place 4 KiB overwrite inside B's existing 12 KiB subblock fragment
+    // (offset 4096..8192) must be logged by HAWC, while extending past 12 KiB
+    // (offset 12288..16384) must fall back (`None`).
+    assert_eq!(
+        drive(&mut fs2, &mut d, |x| x.log_data(fb, 12_288, &[0xEE; 4096])).unwrap(),
+        None
+    );
+    let patch_b = vec![0xCCu8; 4096];
+    let p_ow = drive(&mut fs2, &mut d, |x| x.log_data(fb, 4096, &patch_b))
+        .unwrap()
+        .expect("in-place overwrite inside subblock fragment logged");
+    assert!(!p_ow.new_block);
+    assert!(!p_ow.zero_rest);
+    sync(&mut fs2, &mut d);
+
+    // Crash again before overwrite goes home; replay must apply the 4 KiB
+    // patch and leave A and the rest of B intact.
+    drop(fs2);
+    let mut fs3 = d.mount(id, 0);
+    let mut want_b = data_b;
+    want_b[4096..8192].fill(0xCC);
+    assert_eq!(read_file(&mut fs3, &mut d, fa), data_a);
+    assert_eq!(read_file(&mut fs3, &mut d, fb), want_b);
+
+    let rep = drive(&mut fs3, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs3, &mut d, |x| x.unmount(now())).unwrap();
 }

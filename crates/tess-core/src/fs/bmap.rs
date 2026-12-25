@@ -380,7 +380,10 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     /// (spilling large inline xattrs if needed) without keeping `DiskInode` locals
     /// across block allocation.
     #[inline(never)]
-    fn clear_inline_file(&mut self, ino: u64) -> Result<Option<(Vec<u8>, u64)>, FsError> {
+    pub(crate) fn clear_inline_file(
+        &mut self,
+        ino: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, FsError> {
         let (inline_bytes, saved_size, spill_xattr) = {
             let d = self.inode(ino)?;
             if d.flags & inode::iflags::INLINE_DATA == 0
@@ -597,7 +600,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         }
         let want_nsub = if !alloc
             || !self.has_subblocks
-            || create != Create::Data
+            || !matches!(create, Create::Data | Create::Piece)
             || u64::from(need_bytes) >= dbs
         {
             d_sub
