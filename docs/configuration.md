@@ -18,7 +18,7 @@ name = "prod"
 id = "45ba75dd60d2e926d786d87f1214ccfb"
 epoch = 12
 view_epoch = 12
-level = 15
+level = 16
 
 [[node]]
 id = 1
@@ -26,8 +26,8 @@ name = "node1"
 data = "10.0.0.1:1191"
 quorum = true
 manager = true
-version = "1.7.1"
-level = 15
+version = "1.8.0"
+level = 16
 pubkey = "…"
 
 [[nsd]]
