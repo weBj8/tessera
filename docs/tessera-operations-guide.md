@@ -670,6 +670,7 @@ commit its changes. Blocks a snapshot holds are not charged to quotas.
 tess fs add-disk fs4 h3@slow:dataOnly      # on a node that mounts fs4 (or with it unmounted everywhere)
 tess fs restripe fs4                       # spread every file over its pool's disks (job)
 tess fs remove-disk fs4 h1                 # online: empty the disk, then drop it (job)
+tess nsd delete h1                         # remove the free NSD from the cluster and release its block device (alias: remove)
 tess fs migrate fs4 --to slow              # move all data to one pool (job)
 tess fs trim fs4                           # reclaim free blocks via NSD discard (non-blocking job; --pool POOL, --wait)
 tess cluster set --auto-trim "0 3 1 * *"   # automatic monthly trim at 03:00 UTC on day 1 ("" disables)
@@ -868,7 +869,7 @@ Every `tess` command and the IBM Storage Scale command it stands for:
 |---|---|
 | `mmcrcluster`, `mmlscluster`, `mmchconfig` | `tess cluster create`, `show`, `status`, `set` |
 | `mmaddnode`, `mmchnode`, `mmdelnode`, `mmgetstate` | `tess node add`, `set`, `remove`, `list`, `status` |
-| `mmcrnsd`, `mmlsnsd`, `mmlsdisk` | `tess nsd create`, `list` |
+| `mmcrnsd`, `mmdelnsd`, `mmlsnsd`, `mmlsdisk` | `tess nsd create`, `delete` (`remove`), `list` |
 | `mmchdisk stop`, `mmchdisk start` | `tess nsd stop`, `tess nsd start` |
 | `mmcrfs`, `mmlsfs`, `mmdelfs`, `mmmount` | `tess fs create [--max-inodes] [--block-size] [--inode-size] [--data-csum] [--log-copies]`, `list`, `delete`, `mount`, `prepare` |
 | `mmchfs --inode-limit` | `tess fs set-max-inodes` |

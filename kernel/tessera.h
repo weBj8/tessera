@@ -1523,6 +1523,7 @@ int tess_disks_grow(struct tess_sb *s);
 void tess_disks_shrink(struct tess_sb *s, u32 n);
 /* Copy what differs to member `member` of disk `index` (§12.7). */
 void tess_disks_close(struct tess_sb *s);
+void tess_disks_close_removed(struct tess_sb *s);
 void tess_writes_drain(struct tess_sb *s);
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write);

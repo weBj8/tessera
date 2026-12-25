@@ -260,9 +260,15 @@ static struct tess_disk *get_disk(struct tess_sb *s, u32 disk)
  */
 static u32 member_state(struct tess_sb *s, struct tess_member *m)
 {
-	u32 gen = (u32)atomic_read_acquire(&tm.prep_gen) + 1;
-	u64 c = READ_ONCE(m->st_cache);
+	u32 gen;
+	u64 c;
 	u32 st;
+
+	/* Once removed, a disk never returns (§6.4); its NSD may be deleted. */
+	if (READ_ONCE(m->state0) == TESS_DISK_REMOVED)
+		return TESS_DISK_REMOVED;
+	gen = (u32)atomic_read_acquire(&tm.prep_gen) + 1;
+	c = READ_ONCE(m->st_cache);
 
 	if (c >> 32 == gen)
 		return (u32)c;
@@ -272,7 +278,7 @@ static u32 member_state(struct tess_sb *s, struct tess_member *m)
 	/* A disk not in the configuration yet (being added) and a handle
 	 * not prepared (mkfs) keep their own state. */
 	if (st == TESS_STATE_UNKNOWN)
-		return m->state0;
+		return READ_ONCE(m->state0);
 	WRITE_ONCE(m->st_cache, (u64)gen << 32 | st);
 	return st;
 }
@@ -707,13 +713,16 @@ static void reopen_member(struct tess_sb *s, struct tess_disk *d, u32 i)
 {
 	char *path;
 
-	if (READ_ONCE(d->m[i].opened))
+	if (READ_ONCE(d->m[i].opened) ||
+	    member_state(s, &d->m[i]) == TESS_DISK_REMOVED)
 		return;
 	path = kmalloc(PATH_MAX, GFP_NOIO);
 	if (!path)
 		return;
 	mutex_lock(&s->open_lock);
-	if (!d->m[i].opened && !open_member(s, d, i, path, true))
+	if (!d->m[i].opened &&
+	    READ_ONCE(d->m[i].state0) != TESS_DISK_REMOVED &&
+	    !open_member(s, d, i, path, true))
 		pr_info("tessera: disk %u member %u is back\n", d->index, i);
 	mutex_unlock(&s->open_lock);
 	kfree(path);
@@ -3159,6 +3168,51 @@ void tess_disks_shrink(struct tess_sb *s, u32 n)
 				d->m[j].bdev_file = NULL;
 			}
 			WRITE_ONCE(d->m[j].opened, false);
+		}
+	}
+}
+
+/*
+ * Close local block device handles of disks that became TESS_DISK_REMOVED
+ * while mounted (§6.1, §18.3) so the underlying device can be reclaimed or
+ * destroyed online after `tess fs remove-disk` and `tess nsd delete`.
+ */
+void tess_disks_close_removed(struct tess_sb *s)
+{
+	u32 i, j, nd;
+	bool drained = false;
+
+	if (!s->disks)
+		return;
+	nd = smp_load_acquire(&s->n_disks);
+	for (i = 0; i < nd; i++) {
+		struct tess_disk *d = &s->disks[i];
+		u32 nm = smp_load_acquire(&d->n);
+
+		for (j = 0; j < nm; j++) {
+			struct tess_member *m = &d->m[j];
+			struct file *bf = NULL;
+
+			if (READ_ONCE(m->state0) != TESS_DISK_REMOVED)
+				continue;
+			mutex_lock(&s->open_lock);
+			WRITE_ONCE(m->opened, false);
+			bf = m->bdev_file;
+			WRITE_ONCE(m->bdev_file, NULL);
+			mutex_unlock(&s->open_lock);
+			if (!bf)
+				continue;
+			if (!drained) {
+				tess_writes_drain(s);
+				drained = true;
+			}
+			cancel_work_sync(&d->flush_work);
+			mutex_lock(&d->flush_lock);
+			mutex_unlock(&d->flush_lock);
+			synchronize_rcu();
+			bdev_fput(bf);
+			pr_info("tessera: disk %u member %u removed, closed local device\n",
+				d->index, j);
 		}
 	}
 }

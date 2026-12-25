@@ -911,6 +911,28 @@ static void tess_prep_work_fn(struct work_struct *w)
 		WRITE_ONCE(s->attr_probe, tess_fs_attr_probe(s->fs));
 		WRITE_ONCE(s->file_ship, tess_fs_file_ship(s->fs));
 		WRITE_ONCE(s->heat_on, tess_fs_heat_enabled(s->fs) != 0);
+		/* Mark disks newly removed so handles can be closed below. */
+		if (s->disks) {
+			u32 di, dj, nd = smp_load_acquire(&s->n_disks);
+
+			for (di = 0; di < nd; di++) {
+				struct tess_disk *d = &s->disks[di];
+				u32 nm = smp_load_acquire(&d->n);
+
+				for (dj = 0; dj < nm; dj++) {
+					struct tess_member *m = &d->m[dj];
+
+					if (tess_fs_member_state(s->fs,
+								 d->index,
+								 dj) !=
+					    TESS_DISK_REMOVED)
+						continue;
+					WRITE_ONCE(m->state0,
+						   TESS_DISK_REMOVED);
+					WRITE_ONCE(m->st_cache, 0);
+				}
+			}
+		}
 		/* A disk of the descriptor set went down (§7.2): move it. */
 		if (!move && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
 		    tess_fs_desc_wants_move(s->fs)) {
@@ -921,6 +943,42 @@ static void tess_prep_work_fn(struct work_struct *w)
 	}
 	mutex_unlock(&tm.mounts_lock);
 	kfree(pw);
+	for (;;) {
+		struct tess_sb *close_rem = NULL;
+
+		mutex_lock(&tm.mounts_lock);
+		list_for_each_entry(s, &tm.mounts, list) {
+			u32 di, dj, nd;
+
+			if (!s->disks)
+				continue;
+			nd = smp_load_acquire(&s->n_disks);
+			for (di = 0; di < nd && !close_rem; di++) {
+				struct tess_disk *d = &s->disks[di];
+				u32 nm = smp_load_acquire(&d->n);
+
+				for (dj = 0; dj < nm; dj++) {
+					struct tess_member *m = &d->m[dj];
+
+					if (READ_ONCE(m->state0) ==
+						    TESS_DISK_REMOVED &&
+					    (READ_ONCE(m->opened) ||
+					     READ_ONCE(m->bdev_file))) {
+						atomic_inc(&s->refs);
+						close_rem = s;
+						break;
+					}
+				}
+			}
+			if (close_rem)
+				break;
+		}
+		mutex_unlock(&tm.mounts_lock);
+		if (!close_rem)
+			break;
+		tess_disks_close_removed(close_rem);
+		tess_mount_put(close_rem);
+	}
 	if (move) {
 		/* Outside mounts_lock: the barrier's revokes take it. */
 		bool moved = false;

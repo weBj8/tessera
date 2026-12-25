@@ -227,6 +227,7 @@ The label is 512 bytes, written at byte 4096 and at 64 KiB before the end of the
 
 - A label is valid if magic, format and CRC match. Of two valid copies the higher `label_gen` wins.
 - `tess nsd create` writes the label on the server node (through its `tesserad`) and records the NSD in the configuration: name, id, server, device path and failure group. The device is identified by its configured path; the label is checked on every open, so a wrong device is refused rather than used.
+- `tess nsd delete` (alias `remove`, GPFS `mmdelnsd`) removes a free NSD — one not referenced by any live disk of any file system and with no active administrative operation — from the configuration and advances the view epoch. Its server stops serving the device and mounted nodes close handles of disks marked `removed`, releasing the underlying block device online.
 - A node has at most one live superblock per file system: mounts of the same one, also at the same time, wait for each other and share it. Two would write the same log slot and answer for each other's tokens.
 - A mounting node opens each NSD of the file system locally if it is the NSD's server, else through the server. The module opens a local NSD exclusively, once for all its uses.
 - Formatting a file system rewrites each label with the file system id and disk number, last, so a disk is either free or completely part of the file system.
@@ -1225,7 +1226,7 @@ One CLI, `tess`, talking to the local `tesserad` (root only). Every command corr
 |---|---|---|
 | `cluster create`, `key`, `join-key`, `show`, `status`, `set` | `mmcrcluster`, `mmlscluster`, `mmchconfig` | cluster, key, parameters |
 | `node add`, `set`, `remove`, `list`, `status` | `mmaddnode`, `mmchnode`, `mmdelnode`, `mmgetstate` | nodes and manager roles |
-| `nsd create`, `list`, `stop`, `start` | `mmcrnsd`, `mmlsnsd`, `mmchdisk stop/start`, `mmlsdisk` | NSDs |
+| `nsd create`, `delete`, `list`, `stop`, `start` | `mmcrnsd`, `mmdelnsd`, `mmlsnsd`, `mmchdisk stop/start`, `mmlsdisk` | NSDs |
 | `fs create`, `list`, `delete`, `mount`, `prepare`, `set-manager` | `mmcrfs` (`-F`), `mmlsfs`, `mmdelfs`, `mmmount`, `mmchmgr` | file systems and FSM placement |
 | `fs add-disk`, `remove-disk [--force]` | `mmadddisk`, `mmdeldisk [-p]` | disks while mounted |
 | `fs add-slots` | recovery logs added as nodes mount | log slots while mounted (§18.3) |

@@ -1784,6 +1784,41 @@ impl ClusterConfig {
         Ok(())
     }
 
+    /// Delete a free NSD from the configuration (GPFS `mmdelnsd`, §6.1).
+    ///
+    /// Refuses an NSD still referenced by any live disk of any file system or
+    /// by an active administrative operation. Disks already recorded in
+    /// `FsConfig::removed` keep their slot index without referencing the NSD.
+    pub fn delete_nsd(&mut self, name: &str) -> Result<NsdConfig, ConfigError> {
+        let pos = self
+            .nsds
+            .iter()
+            .position(|d| d.name == name)
+            .ok_or_else(|| invalid(format!("no NSD {name}")))?;
+        if let Some(f) = self
+            .filesystems
+            .iter()
+            .find(|f| f.live_nsds().contains(&name))
+        {
+            return Err(invalid(format!(
+                "NSD {name} is in use by file system {}",
+                f.name
+            )));
+        }
+        if let Some(op) = self.ops.iter().find(|o| {
+            !o.stage.is_terminal()
+                && (o.disk == name || (o.kind == AdminOpKind::NsdStart && o.target == name))
+        }) {
+            return Err(invalid(format!("NSD {name} has active admin op {}", op.id)));
+        }
+        let mut next = self.clone();
+        let removed = next.nsds.remove(pos);
+        next.bump_view();
+        next.validate()?;
+        *self = next;
+        Ok(removed)
+    }
+
     pub fn node_id(&self, name: &str) -> Result<u32, ConfigError> {
         self.node_by_name(name)
             .map(|n| n.id)
@@ -1973,15 +2008,11 @@ impl ClusterConfig {
         let mut disks = Vec::new();
         for (i, name) in f.nsds().into_iter().enumerate() {
             if f.is_removed(i + 1) {
-                // Never opened; its NSD may be gone or reused.
-                let nsd_id = self
-                    .nsd(name)
-                    .ok()
-                    .and_then(|d| parse_hex16(&d.id).ok())
-                    .unwrap_or_default();
+                // Never opened; its NSD may be gone or its name reused by a
+                // new NSD later, so never resolve `name` in `self.nsds`.
                 disks.push(CtlDisk {
                     index: i as u32 + 1,
-                    nsd_id,
+                    nsd_id: [0; 16],
                     dev: Bytes::default(),
                     server: local,
                     member: 0,
@@ -3765,5 +3796,88 @@ mod tests {
         assert_eq!(c.jobs[1].id, rid);
         assert!(c.job_cancel(rid));
         assert_eq!(c.jobs[0].state, JobState::Running);
+    }
+
+    #[test]
+    fn delete_nsd_lifecycle() {
+        let mut c = ClusterConfig::new("c", [1; 16]);
+        c.add_node(Some(1), "n1", "10.0.0.1:1191".parse().unwrap(), true)
+            .unwrap();
+        c.add_node(Some(2), "n2", "10.0.0.2:1191".parse().unwrap(), false)
+            .unwrap();
+        let make_nsd = |name: &str, id_byte: u8, server: &str, dev: &str| NsdConfig {
+            name: name.into(),
+            id: hex(&[id_byte; 16]),
+            server: server.into(),
+            device: dev.into(),
+            fg: 1,
+            state: NsdState::Up,
+            down_reason: NsdDownReason::None,
+            full_repair: false,
+        };
+        c.add_nsd(make_nsd("d1", 0x11, "n1", "/dev/vdb")).unwrap();
+        c.add_nsd(make_nsd("d2", 0x22, "n1", "/dev/vdc")).unwrap();
+        c.add_nsd(make_nsd("free", 0x33, "n2", "/dev/vdd")).unwrap();
+
+        c.add_fs(FsConfig {
+            name: "fs0".into(),
+            id: hex(&[9; 16]),
+            log_slots: 4,
+            token_server: "n1".into(),
+            disks: vec!["d1".into(), "d2".into()],
+            removed: vec![],
+            pools: vec![],
+            default_pool: None,
+            fast_tier_pool: None,
+            policy: String::new(),
+            data_copies: 1,
+            max_copies: 1,
+            meta_copies: 1,
+            max_meta_copies: 1,
+            log_copies: 0,
+            read_replica: ReadReplica::Local,
+            write_cache: 0,
+            slots: vec![],
+            policy_wake: 0,
+        })
+        .unwrap();
+
+        // Deleting an unknown or live-in-use NSD fails.
+        assert!(c.delete_nsd("nope").is_err());
+        assert!(c.delete_nsd("d1").is_err());
+
+        // Deleting a free NSD succeeds, bumps view_epoch, drops it from
+        // served_nsds, and lets its server node be removed.
+        assert_eq!(c.served_nsds(2).unwrap().nsds.len(), 1);
+        let ve0 = c.view_epoch();
+        let del_free = c.delete_nsd("free").unwrap();
+        assert_eq!(del_free.name, "free");
+        assert!(c.view_epoch() > ve0);
+        assert!(c.served_nsds(2).unwrap().nsds.is_empty());
+        c.remove_node(2).unwrap();
+
+        // Active remove-disk op blocks deletion until it completes.
+        let op_id = c.op_submit_remove_disk("fs0", "d1", false).unwrap();
+        assert!(c.delete_nsd("d1").is_err());
+
+        // Mark op done and record disk 1 removed, just as AdminOpStage::Config does.
+        c.filesystems[0].removed.push(1);
+        c.ops.iter_mut().find(|o| o.id == op_id).unwrap().stage = AdminOpStage::Done;
+
+        // Now d1 is free: delete succeeds, validate passes, served_nsds drops d1,
+        // and mount_prepare emits zeroed nsd_id with REMOVED state.
+        let del_d1 = c.delete_nsd("d1").unwrap();
+        assert_eq!(del_d1.device, "/dev/vdb");
+        assert_eq!(c.served_nsds(1).unwrap().nsds.len(), 1);
+        let prep = c.mount_prepare(&c.filesystems[0], 1).unwrap();
+        assert_eq!(prep.disks[0].state, tess_proto::ctl::disk_state::REMOVED);
+        assert_eq!(prep.disks[0].nsd_id, [0; 16]);
+
+        // Reusing the deleted name "d1" for a brand-new NSD does not collide
+        // with the removed slot 1 in mount_prepare.
+        c.add_nsd(make_nsd("d1", 0x44, "n1", "/dev/vde")).unwrap();
+        let prep2 = c.mount_prepare(&c.filesystems[0], 1).unwrap();
+        assert_eq!(prep2.disks[0].state, tess_proto::ctl::disk_state::REMOVED);
+        assert_eq!(prep2.disks[0].nsd_id, [0; 16]);
     }
 }

@@ -695,12 +695,13 @@ pub unsafe extern "C" fn tess_fs_prepare_changed(
     // glue adds new members (`tess_disks_members`); dropped ones are no
     // longer in the prepare, so their state reads as down.
     if p.n_disks() == f.prep.n_disks() && p.disks != f.prep.disks {
-        // A copy keeps its place: members are only appended or dropped.
+        // A copy keeps its place: members are only appended or dropped, and a
+        // removed disk may lose its NSD id once deleted from configuration.
         let same = f.prep.disks.iter().all(|d| {
             p.disks
                 .iter()
                 .filter(|e| e.index == d.index && e.member == d.member)
-                .all(|e| e.nsd_id == d.nsd_id)
+                .all(|e| e.nsd_id == d.nsd_id || e.state == tess_proto::ctl::disk_state::REMOVED)
         });
         if same {
             f.prep.disks = p.disks.clone();

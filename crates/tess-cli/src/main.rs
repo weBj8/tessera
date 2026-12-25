@@ -294,6 +294,10 @@ enum NsdCmd {
     },
     /// List NSDs.
     List,
+    /// Remove a free NSD from the cluster and stop serving its device
+    /// (GPFS `mmdelnsd`, §6.1).
+    #[command(visible_alias = "remove")]
+    Delete { name: String },
     /// Stop using an NSD: the other copies of its blocks carry on without
     /// it (§6.4, §12).
     Stop { name: String },
@@ -1087,6 +1091,31 @@ fn run(cli: Cli) -> Res {
                     d.device
                 );
             }
+        }
+        Cmd::Nsd(NsdCmd::Delete { name }) => {
+            let (removed, c) = api.update(|c| Ok(c.delete_nsd(&name)?))?;
+            // Wait briefly for the local module (if this node served the NSD)
+            // to apply the new view_epoch and release its block device handle
+            // so callers can reclaim or destroy the device immediately.
+            let target_ve = c.view_epoch();
+            if let Ok(m) = Module::open()
+                && let Ok(st) = m.status()
+                && c.nodes
+                    .iter()
+                    .any(|n| n.id == st.local && n.name == removed.server)
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if m.status().is_ok_and(|cur| cur.epoch >= target_ve) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            println!(
+                "deleted NSD {name} ({} on {}), epoch {}",
+                removed.device, removed.server, c.cluster.epoch
+            );
         }
         Cmd::Nsd(NsdCmd::Stop { name }) => {
             let (_, c) = api.update(|c| {
