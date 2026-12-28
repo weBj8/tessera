@@ -1002,7 +1002,7 @@ end_wb:
  * commit); groups of 32 made that a third of a 3-node shared-file write.
  */
 #define TESS_WB_GROUP TESS_MAP_RANGE_MAX
-/* More than a group: the open group's blocks are counted, not queued. */
+/* Two groups in flight at once so one writes while the next builds. */
 #define TESS_WB_PAR (2 * TESS_WB_GROUP)
 /*
  * Blocks of a group that follow each other on every copy's disk go out
@@ -1034,12 +1034,11 @@ static void tess_wb_put(struct tess_wb *wb)
 		kfree(wb);
 }
 
-/* One more block in flight. */
+/* One more block in flight in this writeback pass. */
 static void tess_wb_get(struct tess_wb *wb)
 {
 	refcount_inc(&wb->ref);
 	atomic_inc(&wb->pending);
-	atomic_inc(&wb->s->wb_inflight);
 }
 
 struct tess_wb_group;
@@ -1083,6 +1082,7 @@ static void wb_done(struct tess_wb *wb, int err)
 	if (err)
 		WRITE_ONCE(wb->err, err);
 	atomic_dec(&wb->pending);
+	smp_mb__after_atomic();
 	wake_up(&wb->wq);
 	if (atomic_dec_return(&s->wb_inflight) < TESS_WB_PAR)
 		wake_up(&s->wb_wq);
@@ -1473,6 +1473,7 @@ static void wb_submit(struct inode *inode, struct tess_wb *wb,
 		return;
 	}
 	tess_wb_get(wb);
+	atomic_inc(&wb->s->wb_inflight);
 	queue_work(tm.wb_wq, &ww->work);
 }
 
@@ -1674,7 +1675,14 @@ static void wb_group_work(struct work_struct *w)
  */
 static void wb_group_submit(struct inode *inode, struct tess_wb_group *g)
 {
-	if (g && g->n && READ_ONCE(TESS_SB(inode->i_sb)->file_ship)) {
+	struct tess_sb *s = TESS_SB(inode->i_sb);
+
+	if (!g || !g->n) {
+		kfree(g);
+		return;
+	}
+	atomic_add(g->n, &s->wb_inflight);
+	if (READ_ONCE(s->file_ship)) {
 		g->inode = inode;
 		INIT_WORK(&g->work, wb_group_work);
 		queue_work(tm.wb_wq, &g->work);
@@ -1706,19 +1714,40 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 	for (i = 0; i < n; i++)
 		len += folio_size(f[i]);
 	/* A full group, or one this block does not follow, goes first: the
-	 * open group (counted in flight, not queued) stays below a group. */
+	 * open group (not yet queued) stays below a group. */
 	if (g && (g->n == TESS_WB_GROUP || pos % bs || len != bs ||
 		  g->first + g->n != pos / bs)) {
 		wb_group_submit(inode, g);
 		*gp = g = NULL;
 	}
-	wb_wait(wb, TESS_WB_PAR - 1);
-	if (atomic_read(&s->wb_inflight) >= TESS_WB_PAR)
+	/*
+	 * Submit any open group before sleeping on a throttle wait: its
+	 * folios already carry PG_writeback and must not sit unqueued
+	 * while this thread waits on writeback or ioend progress.
+	 */
+	if (atomic_read(&wb->pending) >= TESS_WB_PAR) {
+		if (g) {
+			wb_group_submit(inode, g);
+			*gp = g = NULL;
+		}
+		wb_wait(wb, TESS_WB_PAR - 1);
+	}
+	if (atomic_read(&s->wb_inflight) >= TESS_WB_PAR) {
+		if (g) {
+			wb_group_submit(inode, g);
+			*gp = g = NULL;
+		}
 		wait_event(s->wb_wq,
 			   atomic_read(&s->wb_inflight) < TESS_WB_PAR);
-	if (atomic_read(&s->ioend_blocks) >= TESS_IOEND_MAX)
+	}
+	if (atomic_read(&s->ioend_blocks) >= TESS_IOEND_MAX) {
+		if (g) {
+			wb_group_submit(inode, g);
+			*gp = g = NULL;
+		}
 		wait_event(s->ioend_wq,
 			   atomic_read(&s->ioend_blocks) < TESS_IOEND_MAX);
+	}
 	if (pos % bs || len != bs) {
 		wb_submit(inode, wb, f, n, buf);
 		return;
