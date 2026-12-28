@@ -1,327 +1,366 @@
-// Remote NSD writes with unknown outcome (NsdSettle, architecture §13.5, §14.4).
+// Remote NSD writes with unknown outcome (NsdSettle, architecture §13.5), and
+// the fencing of members that left (§14.4, §14.5).
 //
-// Two clients share a block under a mutually exclusive write token (at most one
-// client holds the token at a time) and write to an NSD server S over an
-// asynchronous network where writes may be delayed, reordered, or have their
-// replies lost. Before retrying an uncertain write or releasing its token (on
-// revoke, withdraw, shutdown or unmount), a client settles the write's xid via
-// NsdSettle, or observes that it was expelled (S drains removed members) or
-// that S left the view (S's disk lease stops its writes).
+// Clients 1 and 2 write one block under an exclusive token, through the NSD
+// server S, over a network that delays, reorders and loses. A client whose
+// write got no answer settles it before it writes again or gives the token
+// up: S says it has ended or never will run, or this node was expelled, or S
+// left the view. A token whose holder left goes on once S has fenced the view
+// without it.
 //
-// Safety properties checked exhaustively by TLC:
-// - noClobber: no older write ever overwrites a newer write on disk.
-// - noWriteWithoutLease: S never executes a write once its disk lease expires.
+// Every node learns of a view by itself. S drains the requests of removed
+// members after it installed the view, one drain per view, which end in any
+// order: meanwhile a removed client that does not know it yet still gives
+// tokens up to a manager that does not know it either. A discard is a write
+// here.
+//
+// Not modelled: the disk lease by time. A write runs only if it came with S's
+// own view, since a newer one ends S's lease at once (§14.5); a server that
+// was removed ends what it runs before it serves again.
 module nsd_settle {
   pure val CLIENTS = Set(1, 2)
+  pure val S = 3
+  pure val M = 4                    // the token manager, always a member
   pure val MAX_WRITES = 3
+  pure val MAX_VIEWS = 4
 
-  type WriteReq = { from: int, xid: int, epoch: int, val_: int }
+  // Incarnations of the clients, 0: not a member; whether S is one.
+  type View = { inc: int -> int, server: bool }
+  type Write = { from: int, inc: int, xid: int, epoch: int }
+  // `gone`: the views S installed since that removed its sender.
+  type Active = { w: Write, started: bool, gone: Set[int] }
+  // `write`: the xid not known to have ended, 0 for none; `unsure`: its
+  // answer will not come.
+  type Client = { inc: int, token: bool, write: int, unsure: bool }
 
-  var tokenHolder: int              // 0 = none, 1 or 2
-  var nextXid: int                  // monotonically increasing xid & write value
-  var clientEpoch: int -> int       // view epoch known to each client
-  var clientExpels: int -> int      // expel count of each client
-  var serverEpoch: int              // S's current view epoch
-  var serverMembers: Set[int]       // members in S's current view
-  var serverLease: bool             // S holds a valid disk lease (§14.4)
+  var views: List[View]
+  var view: int -> int              // the view each node is in, from 1
+  var client: int -> Client         // inc 0: expelled
+  var holder: (int, int)            // the manager's: node and incarnation
+  var nextXid: int
+  var net: Set[Write]
+  var active: Set[Active]           // at S, waiting for a thread or running
+  var refused: Set[(int, int)]      // at S
+  var fenced: int                   // at S: the view it is drained for
+  var drains: Set[int]              // at S: the views whose drain has not ended
+  // Writes a client went on after, and whether one landed later than that, or
+  // while somebody else had the token.
+  var ended: Set[int]
+  var late: bool
 
-  // Client-side write tracking:
-  // inflight: (client, xid, writeExpels) waiting for normal write reply
-  // unsure:   (client, xid, writeExpels) timed out / conn dropped, needs settle
-  var inflight: Set[(int, int, int)]
-  var unsure: Set[(int, int, int)]
-
-  // Network bags:
-  var netWrites: Set[WriteReq]          // NsdWrite frames on the wire
-  var netWriteReplies: Set[(int, int)]  // (client, xid) successful replies
-  var netSettles: Set[(int, int)]       // (client, xid) NsdSettle requests
-  var netSettleReplies: Set[(int, int)] // (client, xid) NsdSettle Ok replies
-
-  // Server state:
-  var serverActive: Set[WriteReq]       // writes currently executing on S
-  var serverRefused: Set[(int, int)]    // (from, xid) refused by serve_settle
-
-  // Disk state & monotonicity ghost variable:
-  var diskVal: int                      // value currently stored on disk
-  var clobbered: bool                   // true if any write landed with val_ < diskVal
-  var wroteWithoutLease: bool           // true if any write executed with !serverLease
+  pure def at(vs: List[View], e: int): View = vs[e - 1]
+  val latest = views.length()
+  pure val nobody = (0, 0)
 
   action init = all {
-    tokenHolder' = 0,
+    views' = [{ inc: CLIENTS.mapBy(_ => 1), server: true }],
+    view' = Set(1, 2, S, M).mapBy(_ => 1),
+    client' = CLIENTS.mapBy(_ => { inc: 1, token: false, write: 0, unsure: false }),
+    holder' = nobody,
     nextXid' = 1,
-    clientEpoch' = Map(1 -> 1, 2 -> 1),
-    clientExpels' = Map(1 -> 0, 2 -> 0),
-    serverEpoch' = 1,
-    serverMembers' = CLIENTS,
-    serverLease' = true,
-    inflight' = Set(),
-    unsure' = Set(),
-    netWrites' = Set(),
-    netWriteReplies' = Set(),
-    netSettles' = Set(),
-    netSettleReplies' = Set(),
-    serverActive' = Set(),
-    serverRefused' = Set(),
-    diskVal' = 0,
-    clobbered' = false,
-    wroteWithoutLease' = false,
+    net' = Set(),
+    active' = Set(),
+    refused' = Set(),
+    fenced' = 1,
+    drains' = Set(),
+    ended' = Set(),
+    late' = false,
   }
 
-  def clientHasWrites(c: int): bool =
-    inflight.exists(w => w._1 == c) or unsure.exists(w => w._1 == c)
+  // S was removed since the view it is in: what it still writes goes to a
+  // disk nobody uses.
+  val cut = range(view.get(S) + 1, latest + 1).select(e => not(at(views, e).server)).length() > 0
 
-  // A client acquires the exclusive write token when nobody holds it.
-  action acquireToken = {
+  // ---- the cluster's views
+
+  // One node leaves, comes back, or restarts.
+  action newView(most: int): bool = {
+    nondet n = Set(1, 2, S).oneOf()
+    val v = at(views, latest)
+    // The highest incarnation a client had so far.
+    val top = range(1, latest + 1).foldl(0, (m, e) =>
+      if (n == S) 0
+      else if (at(views, e).inc.get(n) > m) at(views, e).inc.get(n)
+      else m)
+    nondet back = Set(true, false).oneOf()
+    val changed =
+      if (n == S) { ...v, server: not(v.server) }
+      else { ...v, inc: v.inc.set(n, if (back) top + 1 else 0) }
+    all {
+      latest < most,
+      if (n == S or back) true else v.inc.get(n) != 0,
+      views' = views.append(changed),
+      view' = view, client' = client, holder' = holder, nextXid' = nextXid,
+      net' = net, active' = active, refused' = refused, fenced' = fenced, drains' = drains,
+      ended' = ended, late' = late,
+    }
+  }
+
+  action managerInstalls = {
+    nondet e = 2.to(MAX_VIEWS).oneOf()
+    all {
+      e > view.get(M), e <= latest,
+      view' = view.set(M, e),
+      views' = views, client' = client, holder' = holder, nextXid' = nextXid,
+      net' = net, active' = active, refused' = refused, fenced' = fenced, drains' = drains,
+      ended' = ended, late' = late,
+    }
+  }
+
+  // A client in a view that has it. One that came back knows of nothing.
+  action clientInstalls = {
+    nondet c = CLIENTS.oneOf()
+    nondet e = 2.to(MAX_VIEWS).oneOf()
+    all {
+      e > view.get(c), e <= latest,
+      at(views, e).inc.get(c) != 0,
+      view' = view.set(c, e),
+      client' = if (at(views, e).inc.get(c) == client.get(c).inc) client
+                else client.set(c, { inc: at(views, e).inc.get(c), token: false, write: 0, unsure: false }),
+      views' = views, holder' = holder, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
+  }
+
+  // It hears that the others go on without it: its mount fails.
+  action expelled = {
     nondet c = CLIENTS.oneOf()
     all {
-      tokenHolder == 0,
-      serverMembers.contains(c),
-      not(clientHasWrites(c)),
-      tokenHolder' = c,
-      nextXid' = nextXid, clientEpoch' = clientEpoch, clientExpels' = clientExpels,
-      serverEpoch' = serverEpoch, serverMembers' = serverMembers, serverLease' = serverLease,
-      inflight' = inflight, unsure' = unsure, netWrites' = netWrites,
-      netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-      netSettleReplies' = netSettleReplies, serverActive' = serverActive,
-      serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
+      client.get(c).inc != 0,
+      at(views, latest).inc.get(c) != client.get(c).inc,
+      client' = client.set(c, { inc: 0, token: false, write: 0, unsure: false }),
+      view' = view, views' = views, holder' = holder, nextXid' = nextXid,
+      net' = net, active' = active, refused' = refused, fenced' = fenced, drains' = drains,
+      ended' = ended, late' = late,
     }
   }
 
-  // The token holder issues a new remote NSD write (only when no earlier write
-  // of this client is still unsettled or in flight on the same block).
-  action issueWrite = {
-    val c = tokenHolder
-    val x = nextXid
+  action serverInstalls = {
+    nondet e = 2.to(MAX_VIEWS).oneOf()
+    val old = at(views, view.get(S))
+    def left(c: int): bool = old.inc.get(c) != 0 and at(views, e).inc.get(c) != old.inc.get(c)
+    val waits = CLIENTS.exists(c => left(c))
     all {
-      c != 0,
-      x <= MAX_WRITES,
-      not(clientHasWrites(c)),
-      nextXid' = x + 1,
-      inflight' = inflight.union(Set((c, x, clientExpels.get(c)))),
-      netWrites' = netWrites.union(Set({ from: c, xid: x, epoch: clientEpoch.get(c), val_: x })),
-      tokenHolder' = tokenHolder, clientEpoch' = clientEpoch, clientExpels' = clientExpels,
-      serverEpoch' = serverEpoch, serverMembers' = serverMembers, serverLease' = serverLease,
-      unsure' = unsure, netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-      netSettleReplies' = netSettleReplies, serverActive' = serverActive,
-      serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
+      e > view.get(S), e <= latest,
+      at(views, e).server,
+      not(cut) or not(active.exists(a => a.started)),
+      view' = view.set(S, e),
+      active' = active.map(a => if (left(a.w.from)) { ...a, gone: a.gone.union(Set(e)) } else a),
+      drains' = if (waits) drains.union(Set(e)) else drains,
+      fenced' = if (waits or drains != Set()) fenced else e,
+      views' = views, client' = client, holder' = holder, nextXid' = nextXid,
+      net' = net, refused' = refused, ended' = ended, late' = late,
     }
   }
 
-  // Connection drops or RPC times out: client moves write from inflight to unsure.
-  // The NsdWrite packet remains in netWrites / serverActive (server may still run it!).
-  action writeUncertain = {
-    nondet w = inflight.oneOf()
+  // The requests of the members view `e` removed have ended. S says that its
+  // view is fenced once no drain is left, of no view.
+  action drained = {
+    nondet e = drains.oneOf()
     all {
-      inflight' = inflight.exclude(Set(w)),
-      unsure' = unsure.union(Set(w)),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, netWrites' = netWrites, netWriteReplies' = netWriteReplies,
-      netSettles' = netSettles, netSettleReplies' = netSettleReplies,
-      serverActive' = serverActive, serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
+      not(active.exists(a => a.gone.contains(e))),
+      drains' = drains.exclude(Set(e)),
+      fenced' = if (drains == Set(e)) view.get(S) else fenced,
+      views' = views, view' = view, client' = client, holder' = holder,
+      nextXid' = nextXid, net' = net, active' = active, refused' = refused,
+      ended' = ended, late' = late,
     }
   }
 
-  // Client sends NsdSettle(xid) for an uncertain write.
-  action sendSettle = {
-    nondet w = unsure.oneOf()
-    all {
-      serverMembers.contains(w._1),
-      not(netSettles.contains((w._1, w._2))),
-      netSettles' = netSettles.union(Set((w._1, w._2))),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, inflight' = inflight, unsure' = unsure,
-      netWrites' = netWrites, netWriteReplies' = netWriteReplies,
-      netSettleReplies' = netSettleReplies, serverActive' = serverActive,
-      serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
+  // ---- the token
 
-  // Server receives an NsdWrite from the network (serve_track_begin + tess_serve_work).
-  action serverReceiveWrite = {
-    nondet req = netWrites.oneOf()
-    val accepted =
-      not(serverRefused.contains((req.from, req.xid)))
-      and serverMembers.contains(req.from)
-      and req.epoch >= serverEpoch
-      and serverLease
-    all {
-      netWrites' = netWrites.exclude(Set(req)),
-      serverActive' = if (accepted) serverActive.union(Set(req)) else serverActive,
-      // If refused or fenced, server replies with error (write never starts).
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, inflight' = inflight, unsure' = unsure,
-      netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-      netSettleReplies' = netSettleReplies, serverRefused' = serverRefused,
-      diskVal' = diskVal, clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
-
-  // Server finishes executing an active write on disk.
-  action serverFinishWrite = {
-    nondet req = serverActive.oneOf()
-    all {
-      serverActive' = serverActive.exclude(Set(req)),
-      diskVal' = req.val_,
-      clobbered' = (clobbered or (req.val_ < diskVal)),
-      wroteWithoutLease' = (wroteWithoutLease or not(serverLease)),
-      netWriteReplies' = netWriteReplies.union(Set((req.from, req.xid))),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, inflight' = inflight, unsure' = unsure,
-      netWrites' = netWrites, netSettles' = netSettles,
-      netSettleReplies' = netSettleReplies, serverRefused' = serverRefused,
-    }
-  }
-
-  // Server handles NsdSettle(from, xid): adds (from, xid) to refused table;
-  // replies Ok only once no active write with (from, xid) remains.
-  action serverHandleSettle = {
-    nondet s = netSettles.oneOf()
-    val stillActive = serverActive.exists(r => r.from == s._1 and r.xid == s._2)
-    all {
-      serverMembers.contains(s._1),
-      serverRefused' = serverRefused.union(Set(s)),
-      netSettles' = if (stillActive) netSettles else netSettles.exclude(Set(s)),
-      netSettleReplies' = if (stillActive) netSettleReplies else netSettleReplies.union(Set(s)),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, inflight' = inflight, unsure' = unsure,
-      netWrites' = netWrites, netWriteReplies' = netWriteReplies,
-      serverActive' = serverActive, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
-
-  // Client receives normal NsdWrite Ok reply.
-  action clientRecvWriteReply = {
-    nondet r = netWriteReplies.oneOf()
-    all {
-      netWriteReplies' = netWriteReplies.exclude(Set(r)),
-      inflight' = inflight.filter(w => not(w._1 == r._1 and w._2 == r._2)),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, unsure' = unsure, netWrites' = netWrites,
-      netSettles' = netSettles, netSettleReplies' = netSettleReplies,
-      serverActive' = serverActive, serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
-
-  // Client receives NsdSettle Ok reply: write is settled.
-  action clientRecvSettleReply = {
-    nondet r = netSettleReplies.oneOf()
-    all {
-      netSettleReplies' = netSettleReplies.exclude(Set(r)),
-      unsure' = unsure.filter(w => not(w._1 == r._1 and w._2 == r._2)),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, inflight' = inflight, netWrites' = netWrites,
-      netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-      serverActive' = serverActive, serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
-
-  // Client settles uncertain write because it was expelled or S left the view
-  // (after S drained active writes or lost its lease, §13.5).
-  action clientSettleByFence = {
-    nondet w = unsure.oneOf()
-    val clientWasExpelled = clientExpels.get(w._1) != w._3
-    val serverFenced = not(serverLease) and serverActive == Set()
-    all {
-      clientWasExpelled or serverFenced,
-      // Expelled client's active writes were drained by serverViewDropClient.
-      unsure' = unsure.exclude(Set(w)),
-      tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-      clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-      serverLease' = serverLease, inflight' = inflight, netWrites' = netWrites,
-      netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-      netSettleReplies' = netSettleReplies, serverActive' = serverActive,
-      serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
-
-  // Token holder releases the token ONLY after tess_writes_drain (no inflight
-  // or unsettled writes remain).
-  action releaseToken = {
-    val c = tokenHolder
-    all {
-      c != 0,
-      not(clientHasWrites(c)),
-      tokenHolder' = 0,
-      nextXid' = nextXid, clientEpoch' = clientEpoch, clientExpels' = clientExpels,
-      serverEpoch' = serverEpoch, serverMembers' = serverMembers, serverLease' = serverLease,
-      inflight' = inflight, unsure' = unsure, netWrites' = netWrites,
-      netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-      netSettleReplies' = netSettleReplies, serverActive' = serverActive,
-      serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
-    }
-  }
-
-  // Cluster expels client c: S installs a new view without c and waits for
-  // c's active writes to drain (tess_fence_after_view) before tokens move.
-  action expelClient = {
+  action grant = {
     nondet c = CLIENTS.oneOf()
     all {
-      serverMembers.contains(c),
-      serverMembers.size() > 1,
-      // tess_fence_after_view drains active_serves of c before recovery/token release.
-      not(serverActive.exists(r => r.from == c)),
-      serverEpoch' = serverEpoch + 1,
-      serverMembers' = serverMembers.exclude(Set(c)),
-      clientExpels' = clientExpels.set(c, clientExpels.get(c) + 1),
-      tokenHolder' = if (tokenHolder == c) 0 else tokenHolder,
-      inflight' = inflight.filter(w => w._1 != c),
-      clientEpoch' = CLIENTS.mapBy(k => if (k == c) clientEpoch.get(k) else serverEpoch + 1),
-      nextXid' = nextXid, serverLease' = serverLease, unsure' = unsure,
-      netWrites' = netWrites, netWriteReplies' = netWriteReplies,
-      netSettles' = netSettles, netSettleReplies' = netSettleReplies,
-      serverActive' = serverActive, serverRefused' = serverRefused, diskVal' = diskVal,
-      clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
+      holder == nobody,
+      client.get(c).inc != 0,
+      at(views, view.get(M)).inc.get(c) == client.get(c).inc,
+      view.get(c) >= view.get(M),
+      holder' = (c, client.get(c).inc),
+      client' = client.setBy(c, k => { ...k, token: true }),
+      views' = views, view' = view, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
     }
   }
 
-  // Server S leaves the view and loses its disk lease (tess_local_io_enter
-  // prevents new writes; local_io_inflight drains before lease expiry).
-  action serverLoseLease = all {
-    serverLease,
-    serverActive == Set(),
-    serverLease' = false,
-    tokenHolder' = tokenHolder, nextXid' = nextXid, clientEpoch' = clientEpoch,
-    clientExpels' = clientExpels, serverEpoch' = serverEpoch, serverMembers' = serverMembers,
-    inflight' = inflight, unsure' = unsure, netWrites' = netWrites,
-    netWriteReplies' = netWriteReplies, netSettles' = netSettles,
-    netSettleReplies' = netSettleReplies, serverActive' = serverActive,
-    serverRefused' = serverRefused, diskVal' = diskVal,
-    clobbered' = clobbered, wroteWithoutLease' = wroteWithoutLease,
+  // Only once no write is under way (tess_writes_drain).
+  action release = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.token, k.write == 0,
+      client' = client.set(c, { ...k, token: false }),
+      holder' = if (holder == (c, k.inc) and at(views, view.get(M)).inc.get(c) == k.inc) nobody
+                else holder,
+      views' = views, view' = view, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
   }
 
-  action step = any {
-    acquireToken,
-    issueWrite,
-    writeUncertain,
-    sendSettle,
-    serverReceiveWrite,
-    serverFinishWrite,
-    serverHandleSettle,
-    clientRecvWriteReply,
-    clientRecvSettleReply,
-    clientSettleByFence,
-    releaseToken,
-    expelClient,
-    serverLoseLease,
+  // The holder left: its token goes on once S says that it fenced the
+  // manager's view (NsdInfo), or S left as well.
+  action recover = all {
+    holder != nobody,
+    at(views, view.get(M)).inc.get(holder._1) != holder._2,
+    not(at(views, view.get(M)).server)
+      or (view.get(M) >= view.get(S) and fenced >= view.get(M)),
+    holder' = nobody,
+    views' = views, view' = view, client' = client, nextXid' = nextXid,
+    net' = net, active' = active, refused' = refused, fenced' = fenced, drains' = drains,
+    ended' = ended, late' = late,
   }
 
-  val noClobber = not(clobbered)
-  val noWriteWithoutLease = not(wroteWithoutLease)
-  val safe = noClobber and noWriteWithoutLease
+  // ---- the client's write
+
+  action send = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.token, k.write == 0, nextXid <= MAX_WRITES,
+      at(views, view.get(c)).server,
+      client' = client.set(c, { ...k, write: nextXid }),
+      net' = net.union(Set({ from: c, inc: k.inc, xid: nextXid, epoch: view.get(c) })),
+      nextXid' = nextXid + 1,
+      views' = views, view' = view, holder' = holder, active' = active,
+      refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
+  }
+
+  def outstanding(x: int): bool =
+    net.exists(w => w.xid == x) or active.exists(a => a.w.xid == x)
+
+  // The answer comes, that it was written or refused.
+  action answered = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.write != 0, not(k.unsure), not(outstanding(k.write)),
+      client' = client.set(c, { ...k, write: 0 }),
+      ended' = ended.union(Set(k.write)),
+      views' = views, view' = view, holder' = holder, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, late' = late,
+    }
+  }
+
+  // The connection is lost or the call times out.
+  action noAnswer = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.write != 0, not(k.unsure),
+      client' = client.set(c, { ...k, unsure: true }),
+      views' = views, view' = view, holder' = holder, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
+  }
+
+  // Whether S takes a request of client c in view e.
+  def admits(c: int, e: int): bool =
+    at(views, view.get(S)).inc.get(c) != 0 and e >= view.get(S)
+
+  // The question reaches S, which refuses the write from now on.
+  action ask = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.unsure, at(views, view.get(c)).server,
+      admits(c, view.get(c)),
+      refused' = refused.union(Set((c, k.write))),
+      views' = views, view' = view, client' = client, holder' = holder,
+      nextXid' = nextXid, net' = net, active' = active, fenced' = fenced, drains' = drains,
+      ended' = ended, late' = late,
+    }
+  }
+
+  // S does not take the question: that settles nothing.
+  action askRefused = {
+    nondet c = CLIENTS.oneOf()
+    all {
+      client.get(c).unsure, at(views, view.get(c)).server,
+      not(admits(c, view.get(c))),
+      views' = views, view' = view, client' = client, holder' = holder,
+      nextXid' = nextXid, net' = net, active' = active, refused' = refused,
+      fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
+  }
+
+  // S answers the question once the write does not run.
+  action settled = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.unsure, at(views, view.get(c)).server,
+      refused.contains((c, k.write)),
+      not(active.exists(a => a.w.from == c and a.w.xid == k.write)),
+      client' = client.set(c, { ...k, write: 0, unsure: false }),
+      ended' = ended.union(Set(k.write)),
+      views' = views, view' = view, holder' = holder, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, late' = late,
+    }
+  }
+
+  action settledServerLeft = {
+    nondet c = CLIENTS.oneOf()
+    val k = client.get(c)
+    all {
+      k.unsure, not(at(views, view.get(c)).server),
+      client' = client.set(c, { ...k, write: 0, unsure: false }),
+      ended' = ended.union(Set(k.write)),
+      views' = views, view' = view, holder' = holder, nextXid' = nextXid, net' = net,
+      active' = active, refused' = refused, fenced' = fenced, drains' = drains, late' = late,
+    }
+  }
+
+  // ---- the server's work
+
+  // A write comes in: it is refused, or waits for a thread.
+  action arrive = {
+    nondet w = net.oneOf()
+    all {
+      net' = net.exclude(Set(w)),
+      active' = if (refused.contains((w.from, w.xid))) active
+                else active.union(Set({ w: w, started: false, gone: Set() })),
+      views' = views, view' = view, client' = client, holder' = holder,
+      nextXid' = nextXid, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
+  }
+
+  action start = {
+    nondet a = active.oneOf()
+    all {
+      not(a.started),
+      active' = if (admits(a.w.from, a.w.epoch) and a.w.epoch == view.get(S) and not(cut))
+                  active.exclude(Set(a)).union(Set({ ...a, started: true }))
+                else active.exclude(Set(a)),
+      views' = views, view' = view, client' = client, holder' = holder, net' = net,
+      nextXid' = nextXid, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended, late' = late,
+    }
+  }
+
+  action finish = {
+    nondet a = active.oneOf()
+    all {
+      a.started,
+      active' = active.exclude(Set(a)),
+      late' = (late or (not(cut) and (ended.contains(a.w.xid)
+                or (holder != nobody and holder != (a.w.from, a.w.inc))))),
+      views' = views, view' = view, client' = client, holder' = holder, net' = net,
+      nextXid' = nextXid, refused' = refused, fenced' = fenced, drains' = drains, ended' = ended,
+    }
+  }
+
+  action others = any {
+    managerInstalls, clientInstalls, expelled, serverInstalls, drained,
+    grant, release, recover,
+    send, answered, noAnswer, ask, askRefused, settled, settledServerLeft,
+    arrive, start, finish,
+  }
+
+  action step = any { newView(MAX_VIEWS), others }
+  // For every check: four views take many minutes (exhaust_long).
+  action stepFew = any { newView(3), others }
+
+  // No write lands after its client went on, or while another node holds
+  // the token.
+  val safe = not(late)
 }

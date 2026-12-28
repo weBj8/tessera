@@ -13,7 +13,7 @@ changes, then the code.
 | `tess-format` | | On-disk structures, encode/decode, CRC32C, validation. `no_std`, no alloc in the decoders. Golden vectors in `tests/vectors`. |
 | `tess-wire-derive` | | `#[derive(Wire)]` for wire messages. |
 | `tess-proto` | format, wire-derive | Kernel wire protocol: frames, message catalog, the genetlink control messages (`ctl`), the transport MAC (`auth`, keyed BLAKE2s). `no_std` + alloc. |
-| `tess-core` | format, proto | Everything the module decides, as pure state machines: transport and membership (`net`, `svc`), tokens (`tok`: client and server), POSIX locks (`plock`), allocation manager (`allocmgr`), sharded locking (`sync`), timing policy (`timing`), the file system (`fs/`: `ops`, `opctx`, `bmap`, `alloc`, `jnl`, `missed`, `dir`, `names`, `xattr`, `quota`, `fileset`, `snap`, `fsck`, `mkfs`, `cache`, `geo`), policy (`policy`). `no_std` + alloc: no I/O, no clocks except where passed in. |
+| `tess-core` | format, proto | Everything the module decides, as pure state machines: transport and membership (`net`, `svc`), tokens (`tok`: client and server; `revoke`: `Range`, `Flock` and `Open` revokes; `retry`: which errors pass), the life of a mount (`mount`), the copy a scrub repairs from (`scrub`), POSIX locks (`plock`), allocation manager (`allocmgr`), sharded locking (`sync`), timing policy (`timing`), the file system (`fs/`: `ops`, `opctx`, `bmap`, `alloc`, `jnl`, `missed`, `dir`, `names`, `xattr`, `quota`, `fileset`, `snap`, `fsck`, `mkfs`, `cache`, `geo`), policy (`policy`). `no_std` + alloc: no I/O, no clocks except where passed in. |
 | `tess-raft` | proto, wire-derive | Sans-I/O Raft for the configuration store. `no_std` + alloc. |
 | `tess-kabi` | core, format, proto | The `extern "C"` functions the module's C code calls (§1.5). The only crate allowed `unsafe`. `kernel/include/tess_kabi.h` is generated from it. |
 | `tesserad` | core, format, proto, raft, cli, wire-derive | The daemon (library + binary): `daemon` (event loop, Raft, module pushes, jobs, durable ops), `store` (durable Raft state), `config` (the configuration document and its checks), `s3` (S3 config types and CAS), `policy_run` (policy scan/migrate/delete runner), `disk` (NSD labelling), `genl` (generic netlink to the module), `metrics`, `key` (cluster and X25519 node keys), `api`/`proto` (the `tess` socket and the admin protocol). |
@@ -137,6 +137,8 @@ module or a network.
 | `tess-core/tests/shared.rs` | Several nodes sharing one file system through a simulated token server: coherence of cached metadata, quotas across nodes, snapshots seen by other nodes, and a randomized namespace test with crashes checked against a model |
 | `tess-core/tests/tokmodel.rs` | Token protocol randomized model test: concurrent acquires, late grants, overlapping revokes, failing revokes and range keys |
 | `tess-core/tests/tok_relinquish.rs` | A token given back while another request of the node is on its way (found by the protocol model below) |
+| `tess-core/tests/serve.rs` | What the NSD server refuses, settles and drains, and what a client does about a write without an answer (§13.5, §14.4), also against plain sets |
+| `tess-core/tests/tok_fast.rs` | Requests a token shard answers under its own lock, past `Services` (§9.7): refused while its table is rebuilt, at another view, for a node in recovery |
 | `tess-core/tests/tok_handoff.rs` | Multi-scale (3/8/16-node), multi-latency token handoff regression tests for `TimingPolicy::DEFAULT` on shared directories and shared files |
 | `tess-s3` (unit tests) | Signature Versions 4 and 2 against AWS's published examples (presigned URLs and signed chunks included), the listing walk against S3's semantics on random trees, XML, checksums against the CRC catalogue's check values |
 | `tess-s3d/tests/e2e.rs` | The gateway against a temporary directory: objects as files, listing, multipart, pruning, authentication, keys that try to leave the bucket |
@@ -172,23 +174,42 @@ and an account whose uid is yours (`tess-s3d/tests/e2e.rs` writes one).
 that random tests cover badly. `specs/quint/check.sh` checks them in a few
 minutes (run it after changing a protocol or the code it models):
 
+- `anchors`: the steps of the kernel C and of `tesserad` that a model or its
+  replay driver writes down by hand are still the ones it was compared with.
+  `specs/quint/anchors.txt` lists these functions with a hash of their code.
+  When it fails, compare the model with the change, correct whichever is wrong,
+  then run `specs/quint/anchors.py update MODEL`. Never update without that
+  comparison. A decision moved to `tess-core` needs no entry: the replay runs it.
 - `simulate`: random runs of the model, checking its properties.
-- `exhaust`, `exhaust_handover`, `exhaust_recovery`: every state of a small
-  instance, with TLC.
-  `exhaust_long` visits a larger instance of `handover.qnt`; it takes many
-  minutes and runs only when named.
+- `exhaust`, `exhaust_handover`, `exhaust_recovery`, `exhaust_nsd_settle`,
+  `exhaust_inode_reuse`, `exhaust_plocks`, `exhaust_plock_failures`,
+  `exhaust_plock_order`, `exhaust_writeback`, `exhaust_queues`: every state of
+  a small instance, with TLC.
+  `exhaust_long` visits larger instances of `handover.qnt` and
+  `nsd_settle.qnt`; it takes many minutes and runs only when named.
+- `rules`: `inode_reuse.qnt`, `writeback.qnt` and `queues.qnt` name the rules
+  they rest on as switches; with each switched off, TLC has to find a
+  violation.
 - `replay`: `crates/tess-mbt` replays random runs of the model on the real
   state machines with `quint-connect` and compares the state after every
   step. Steps named `...Refused` and `...Waits` change nothing in the model:
-  the code has to turn them down.
+  the code has to turn them down. In every other run of `handover`, `recovery`
+  and the three models of POSIX locks, requests go the module's fast path (§9.7). A replay fails if a
+  kind of step never ran.
 
 | Model | Code it is replayed on | Properties |
 | --- | --- | --- |
 | `tokens.qnt` (§9.3–9.5): one whole key, two nodes with two threads each, requests, revokes, timeouts, tokens given back | `TokServer`, `TokClient`, `Acquire` | No two nodes hold the key in conflicting modes; the server knows every token a node trusts |
 | `handover.qnt` (§9.7, §15.2): two keys moving between two managers, views passed over, late reports and grants; no node fails | `Services`, `TokClient` | No two nodes hold a key; the newest manager, its table rebuilt, knows every token a node trusts |
-| `recovery.qnt` (§15.1, §15.2): nodes fail and come back while the file system manager changes; no expel or withdraw | Not replayed | No journal is replayed by two nodes, and no token it names moves before it was |
-| `nsd_settle.qnt` (§13.5, §14.4): two clients sharing a block via a write token, delayed/reordered remote NSD writes, `NsdSettle`, client expulsion and server disk lease expiry | Not replayed | No late write overwrites a newer write on disk, and no write executes without a valid server lease |
-| `inode_reuse.qnt` (§10.4): two nodes, inode reuse with monotonic generation, coexisting generations in icache, orphan reaping/reclaim, `Range` revokes and delayed writeback | Not replayed | No live file ever holds bytes from an older generation, and no freed inode leaves non-dead dirty pages behind |
+| `recovery.qnt` (§14.3–14.5, §15.1, §15.2, §15.5): nodes, the managers too, crash or are expelled and come back in another incarnation, each learning of a view by itself, while the roles change; one node's mount withdraws, with writes under way and its requests or the answers late. The journals of the managers and restarts under the same incarnation are left out | `Services`, `TokShard`, `TokClient` | No two nodes replay a journal at a time, nor one whose node may still write; no token it names moves before it was replayed; a withdrawn mount that got a token has no journal left to replay; nothing stays shut once all is quiet |
+| `plocks.qnt` (§11.9, §15.1): POSIX locks whose home moves between two managers, requests late, without an answer or made again, a node telling the home what it holds; no node fails (`plock_failures.qnt`) | `Services`, `TokShard`, `HeldLocks`, `Tries` | No two nodes hold conflicting locks; the home, its table rebuilt, knows exactly the locks the nodes hold, but for what a node knows it has to tell; what it tells never conflicts |
+| `plock_failures.qnt` (§11.9, §15.1, §15.2, §15.5): the POSIX lock of a node that crashes and comes back, or whose mount withdraws and is followed by another, while the file system manager and the home change; one owner on the node, one user on a manager; managers do not fail, no node is cut off or expelled while it runs, no clean unmount | `Services`, `TokShard`, `HeldLocks`, `Tries`, `TokClient` | As `plocks.qnt`, and nothing waits for a recovery that is over |
+| `plock_order.qnt` (§11.9): what a home that stays remembers of the requests of a node with two lock owners, more than it can remember, read and write locks, late requests, crashes with higher and lower ids after, withdraws | `Services`, `TokShard` (`PlockOrder`), `HeldLocks` | No two owners hold conflicting locks; the home knows what each has, but for what the node has to tell or a recovery drops |
+| `nsd_settle.qnt` (§13.5, §14.4, §14.5): two clients write a block through an NSD server; writes late, reordered or without an answer, `NsdSettle`, clients and the server leaving and coming back, each node learning of a view by itself, and requests of removed clients drained later, by one drain per view, which end in any order | `Serving`, `Fences`, `admit`, `settle_step` | No write lands after its client went on, or while another node holds the token |
+| `inode_reuse.qnt` (§9.4, §9.5, §10.4): two nodes and an inode number used three times; pages written back in steps (block looked up, bytes on the disk, marked written) while files are unlinked, freed, made anew, evicted, and tokens revoked or given back | `reuse` (which cached inodes are written, dropped or freed), `TokClient` (evicted inodes' tokens) | A file never shows bytes of another, no write is on its way to a freed block, the last write to a file is on the disk or its writer still holds the token, no open file is freed |
+| `repair.qnt` (§6.4, §12.3, §12.4, §12.4a, §12.7): a data or a metadata block with a copy on each of two disks that go down, miss writes and are repaired; up to three nodes, each learning of a disk's state by itself, one failing | `Fs` on in-memory disks (the data block): which copies a write goes to, stale bits, missed-update lists, write intents, what a repair visits and rewrites, a failed node's journal | Whatever copy a node may read has every write done; no recovery undoes a write that was done; a disk that is up has a copy to read |
+| `writeback.qnt` (§11.4): three writeback passes of one mount on two files, what each gathers, hands out and waits for, blocks partly dirty, groups marked written later | `writeback` (when a pass hands out its group, when it waits, what counts) | The passes never wait for each other for good |
+| `queues.qnt` (§8.6, §9.9, §11.4): what is handed out, on two nodes: workers, maps shipped to the other node, write-cache pieces, commits that need room in the log, requests that wait for a revoke | none: the waits are in `kernel/vfs/file.c`, `kernel/blk/disk.c` and `kernel/vfs/dir.c` | Something under way can always go on |
 
 The exhaustive check proves nothing about the code, and the replay is a test,
 not a proof: together they show that the design is sound for small instances

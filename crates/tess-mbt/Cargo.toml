@@ -10,12 +10,15 @@ publish = false
 # stay out of the module's and the programs' builds.
 [workspace]
 
+[dependencies]
+tess-core = { path = "../tess-core" }
+tess-format = { path = "../tess-format" }
+tess-proto = { path = "../tess-proto" }
+
 [dev-dependencies]
 anyhow = "1"
 quint-connect = "0.1.2"
 serde = { version = "1", features = ["derive"] }
-tess-core = { path = "../tess-core" }
-tess-proto = { path = "../tess-proto" }
 
 [profile.test]
 opt-level = 2

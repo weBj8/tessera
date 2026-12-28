@@ -851,6 +851,7 @@ dependencies = [
  "quint-connect",
  "serde",
  "tess-core",
+ "tess-format",
  "tess-proto",
 ]
 

@@ -38,6 +38,8 @@ module handover {
   // The role of each epoch, from 1.
   var roles: List[int]
   var view: int -> int
+  // The newest view each node has heard of, if newer than its own (else 0).
+  var heard: int -> int
   var shards: (int, str) -> Shard
   var last: (int, str) -> int
   var asks: int -> Ask
@@ -62,6 +64,7 @@ module handover {
   action init = all {
     roles' = List(1),
     view' = NODES.mapBy(n => 1),
+    heard' = NODES.mapBy(n => 0),
     shards' = tuples(NODES, KEYS).mapBy(x =>
       if (x._1 == 1) { ...IDLE, serves: true, since: 1 } else IDLE),
     last' = tuples(NODES, KEYS).mapBy(x => if (x._1 == 1) floorOf(1) else 0),
@@ -80,7 +83,7 @@ module handover {
     all {
       role != roleAt(roles, roles.length()),
       roles' = roles.append(role),
-      view' = view, shards' = shards, last' = last, asks' = asks,
+      view' = view, heard' = heard, shards' = shards, last' = last, asks' = asks,
       held' = held, floor' = floor, givenUp' = givenUp, grants' = grants, granted' = granted,
     }
   }
@@ -163,6 +166,7 @@ module handover {
       val v = view.set(n, epoch)
       all {
         view' = v,
+        heard' = if (heard.get(n) > epoch) heard else heard.set(n, 0),
         shards' = now,
         last' = last.keys().mapBy(x =>
           if (x._1 == n and owner(role, x._2) == n) imax(last.get(x), floorOf(epoch)) else last.get(x)),
@@ -176,6 +180,18 @@ module handover {
     }
   }
 
+  // A peer in a newer view, or its own daemon, names it to node `n`.
+  action hear = {
+    nondet n = NODES.oneOf()
+    nondet epoch = 2.to(4).oneOf()
+    all {
+      epoch > view.get(n), epoch > heard.get(n), epoch <= roles.length(),
+      heard' = heard.set(n, epoch),
+      roles' = roles, view' = view, shards' = shards, last' = last, asks' = asks,
+      held' = held, floor' = floor, givenUp' = givenUp, grants' = grants, granted' = granted,
+    }
+  }
+
   // The timer: members not asked yet, or that refused, are asked.
   action tick = {
     nondet n = NODES.oneOf()
@@ -184,7 +200,7 @@ module handover {
     all {
       more != asks,
       asks' = more,
-      roles' = roles, view' = view, shards' = shards, last' = last,
+      roles' = roles, view' = view, heard' = heard, shards' = shards, last' = last,
       held' = held, floor' = floor, givenUp' = givenUp, grants' = grants, granted' = granted,
     }
   }
@@ -203,7 +219,7 @@ module handover {
       floor' = floor.keys().mapBy(x =>
         if (x._1 == a.node and a.keys.contains(x._2)) imax(floor.get(x), a.min) else floor.get(x)),
       asks' = asks.set(i, { ...a, answered: true, snap: snap }),
-      roles' = roles, view' = view, shards' = shards, last' = last,
+      roles' = roles, view' = view, heard' = heard, shards' = shards, last' = last,
       held' = held, givenUp' = givenUp, grants' = grants, granted' = granted,
     }
   }
@@ -244,7 +260,7 @@ module handover {
         if (x._1 == a.srv and counts.contains(x._2) and a.snap.keys().contains(x._2))
           imax(last.get(x), a.snap.get(x._2)) else last.get(x)),
       asks' = woken,
-      roles' = roles, view' = view,
+      roles' = roles, view' = view, heard' = heard,
       held' = held, floor' = floor, givenUp' = givenUp, grants' = grants, granted' = granted,
     }
   }
@@ -258,7 +274,9 @@ module handover {
     val s = server(n, k)
     val sh = shards.get((s, k))
     // Behind that view, it may not know yet who failed (`recovery.qnt`).
-    view.get(s) == view.get(n) and sh.serves and sh.since <= view.get(n) and sh.pending == Set()
+    // Neither grants nor takes one that has heard of a newer view: what that
+    // changes of the disks it does not know (`repair.qnt`).
+    view.get(s) == view.get(n) and heard.get(s) == 0 and heard.get(n) == 0 and sh.serves and sh.since <= view.get(n) and sh.pending == Set()
   }
 
   action acquire = {
@@ -283,7 +301,7 @@ module handover {
       grants' = if (seq < floor.get((n, k))) grants
         else grants.union(Set({ node: n, key: k, seq: seq })),
       granted' = granted + 1,
-      roles' = roles, view' = view, asks' = asks, floor' = floor,
+      roles' = roles, view' = view, heard' = heard, asks' = asks, floor' = floor,
     }
   }
 
@@ -293,7 +311,7 @@ module handover {
     all {
       held' = if (g.seq > floor.get(x) and g.seq > givenUp.get(x)) held.set(x, imax(held.get(x), g.seq)) else held,
       grants' = grants.exclude(Set(g)),
-      roles' = roles, view' = view, shards' = shards, last' = last, asks' = asks,
+      roles' = roles, view' = view, heard' = heard, shards' = shards, last' = last, asks' = asks,
       floor' = floor, givenUp' = givenUp, granted' = granted,
     }
   }
@@ -304,17 +322,18 @@ module handover {
     nondet k = KEYS.oneOf()
     all {
       not(answers(n, k)),
-      roles' = roles, view' = view, shards' = shards, last' = last, asks' = asks,
+      roles' = roles, view' = view, heard' = heard, shards' = shards, last' = last, asks' = asks,
       held' = held, floor' = floor, givenUp' = givenUp, grants' = grants, granted' = granted,
     }
   }
 
   action newRoleFew = all { roles.length() < 4, newRole }
   action step = any {
-    newRoleFew, install, tick, report, hearReport, acquire, installGrant, acquireRefused,
+    newRoleFew, install, hear, tick, report, hearReport, acquire, installGrant, acquireRefused,
   }
 
   // The same with few grants: every state can be visited (`quint verify`).
+  // Without `hear`, which only keeps `acquire` from what it may do here.
   pure val FEW = 2
   action acquireFew = all { granted < FEW, acquire }
   action stepFew = any { newRoleFew, install, tick, report, hearReport, acquireFew, installGrant }

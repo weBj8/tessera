@@ -1,0 +1,106 @@
+# The kernel C and daemon steps that a model, or the driver that replays it,
+# writes down by hand: MODEL FILE:FUNCTION HASH. See anchors.py.
+
+nsd_settle kernel/net/call.c:serve_lock_room 42510f331b36a801
+nsd_settle kernel/net/call.c:tess_serve_work a20f5a56b7595ae6
+nsd_settle kernel/net/call.c:fence_drain 44b1dbb3d3f26b01
+nsd_settle kernel/net/call.c:tess_fence_view 7d130ed3e2cf964f
+nsd_settle kernel/net/call.c:tess_fence_drain fa2cc16f4134ccff
+nsd_settle kernel/net/call.c:wait_nsd_fence 86b10362e2122a18
+nsd_settle kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
+nsd_settle kernel/blk/disk.c:nsd_settle 5a024df705140b0b
+nsd_settle kernel/blk/disk.c:nsd_settle_or_defer c22e9edd58ff4022
+nsd_settle kernel/main.c:lease_valid 444b2bd619ab52d2
+nsd_settle kernel/main.c:tess_local_io_enter ecb7274489203a7e
+nsd_settle kernel/main.c:tess_lease_self_fence e0dad0a9022a96ff
+
+handover kernel/net/tcp.c:conn_dispatch_fast 0a50dd8cc7ae9e9d
+handover kernel/net/call.c:tess_report_work 9c59307dabd1f417
+handover kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
+
+tokens kernel/vfs/tok.c:tess_tok_begin_revoke_key 94f60a6e3b226f8f
+tokens kernel/vfs/tok.c:begin_revoke_meta c61f74100ff7fdc2
+tokens kernel/vfs/tok.c:tess_tok_end_revoke_key 1a1a4cce029edb15
+tokens kernel/vfs/tok.c:tess_handle_revoke 2a0545f86758c6a0
+tokens kernel/vfs/tok.c:tess_tok_pin_key 8d3bfc68df4d305f
+tokens kernel/vfs/tok.c:tess_tok_granted_key 74a2e46a7c2d1c25
+
+writeback kernel/vfs/file.c:wb_batch 33cf54a76aa31f0a
+writeback kernel/vfs/file.c:wb_submit 934d124193e3be2c
+writeback kernel/vfs/file.c:wb_group_submit c25ac581ab381139
+writeback kernel/vfs/file.c:wb_group_finish b14ce77a76bd455c
+writeback kernel/vfs/file.c:wb_group_done 751830d32f23faa8
+writeback kernel/vfs/file.c:wb_done 27e43fdd4c20a651
+writeback kernel/vfs/file.c:wb_wait 4b2abda9fcb94200
+writeback kernel/vfs/file.c:tess_writepages e65734087c03faf2
+writeback kernel/vfs/file.c:tess_ioend_work 58f34a404bba59fb
+
+queues kernel/vfs/file.c:wb_group_map 2d2600be29df0e95
+queues kernel/vfs/file.c:wb_group_ship 3086efb07026dcda
+queues kernel/vfs/file.c:wb_group_work c51f1a47b02b6083
+queues kernel/vfs/file.c:tess_piece_home c8763e374ac75851
+queues kernel/vfs/file.c:piece_wake b493b236b57c2203
+queues kernel/vfs/file.c:tess_wc_take 0c18eade3eddb6b4
+queues kernel/vfs/file.c:tess_ioend_work 58f34a404bba59fb
+queues kernel/blk/disk.c:tess_commit_wait a87e513a01eb39d6
+queues kernel/blk/disk.c:tess_data_drain b9aa907036ea82e0
+queues kernel/vfs/super.c:commit_unlocked_flushed be5f3b920cfe024f
+queues kernel/vfs/inode.c:reap_one bdd07e75985c9f40
+
+inode_reuse kernel/vfs/tok.c:tess_handle_revoke 2a0545f86758c6a0
+inode_reuse kernel/vfs/tok.c:tess_icached_next 64457b570e453c06
+inode_reuse kernel/vfs/inode.c:drop_freed 5783f5102794db87
+inode_reuse kernel/vfs/inode.c:tess_free_orphan b480e000a126f7b3
+inode_reuse kernel/vfs/inode.c:reap_one bdd07e75985c9f40
+inode_reuse kernel/vfs/inode.c:tess_evict_inode 673359f4ce5bf8a6
+inode_reuse kernel/vfs/inode.c:drain_evict_ring b4342111636db064
+inode_reuse kernel/vfs/inode.c:match_with_pages f034ca13060ce1e3
+inode_reuse kernel/vfs/file.c:write_batch f3cbc32663b3cbb9
+inode_reuse kernel/vfs/file.c:tess_file_open f9fde91ab7c68a83
+
+plocks kernel/vfs/flock.c:plock_try fe04ffeb61c6244a
+plocks kernel/vfs/flock.c:plock_home a4a3a8e5318e4baa
+plocks kernel/vfs/flock.c:plock_settle 30b079bafc52a8ef
+plocks kernel/net/call.c:tess_plock_call f20b138bb86e6590
+plocks kernel/net/call.c:tess_report_work 9c59307dabd1f417
+
+plock_failures kernel/vfs/flock.c:plock_try fe04ffeb61c6244a
+plock_failures kernel/vfs/flock.c:plock_home a4a3a8e5318e4baa
+plock_failures kernel/net/call.c:tess_plock_call f20b138bb86e6590
+plock_failures kernel/net/call.c:tess_report_work 9c59307dabd1f417
+plock_failures kernel/vfs/super.c:tess_withdraw_mark c15d8db20c45d775
+plock_failures kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
+plock_failures kernel/vfs/super.c:tess_withdraw_work 2110143d102ffe7b
+plock_failures kernel/vfs/super.c:tess_retire_withdrawn a69a516811e3b3c2
+plock_failures kernel/vfs/super.c:tess_fill_super 346a9398f8429314
+plock_failures kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
+
+plock_order kernel/vfs/flock.c:plock_try fe04ffeb61c6244a
+plock_order kernel/vfs/flock.c:plock_home a4a3a8e5318e4baa
+plock_order kernel/net/call.c:tess_plock_call f20b138bb86e6590
+plock_order kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
+
+recovery kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
+recovery kernel/net/call.c:tess_report_work 9c59307dabd1f417
+recovery kernel/net/call.c:tess_queue_recover 218c34025dc2ada9
+recovery kernel/net/call.c:tess_recover_work 9f2b9722d33c7667
+recovery kernel/net/call.c:recover_once d79d76b89b77ddce
+recovery kernel/net/call.c:tess_recoveries_recheck 65d547c6f4050b97
+recovery kernel/vfs/super.c:tess_withdraw_mark c15d8db20c45d775
+recovery kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
+recovery kernel/vfs/super.c:tess_withdraw_work 2110143d102ffe7b
+recovery kernel/vfs/super.c:tess_retire_withdrawn a69a516811e3b3c2
+
+repair kernel/blk/disk.c:copy_write_one 48102c0905d81e15
+repair kernel/blk/disk.c:miss_lock 185d1208c93b3a46
+repair kernel/blk/disk.c:copies_missed 314dadfb7c45d63d
+repair kernel/blk/disk.c:copies_write d5c58484b3a68ee5
+repair kernel/ctl/genl.c:tess_disk_state_cmd 72b5b876422ed21c
+repair kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
+repair kernel/vfs/tok.c:tess_handle_revoke 2a0545f86758c6a0
+repair kernel/vfs/file.c:tess_job_run e59b16f03580fc52
+repair kernel/vfs/file.c:tess_move b0fd40740c617ee2
+repair kernel/vfs/file.c:move_copy ec1512024bf69aab
+repair kernel/vfs/super.c:tess_sync_work 29eda27ce5888880
+repair kernel/net/call.c:recover_once d79d76b89b77ddce
+repair crates/tesserad/src/daemon.rs:step_admin_op e435aca920d8b1bf
