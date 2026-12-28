@@ -183,11 +183,11 @@ minutes (run it after changing a protocol or the code it models):
 - `simulate`: random runs of the model, checking its properties.
 - `exhaust`, `exhaust_handover`, `exhaust_recovery`, `exhaust_nsd_settle`,
   `exhaust_inode_reuse`, `exhaust_plocks`, `exhaust_plock_failures`,
-  `exhaust_plock_order`, `exhaust_writeback`, `exhaust_queues`: every state of
+  `exhaust_plock_order`, `exhaust_writeback`, `exhaust_queues`, `exhaust_repair`: every state of
   a small instance, with TLC.
-  `exhaust_long` visits larger instances of `handover.qnt` and
-  `nsd_settle.qnt`; it takes many minutes and runs only when named.
-- `rules`: `inode_reuse.qnt`, `writeback.qnt` and `queues.qnt` name the rules
+  `exhaust_long` visits larger instances of `handover.qnt`,
+  `nsd_settle.qnt` and `repair.qnt`; it takes many minutes and runs only when named.
+- `rules`: `inode_reuse.qnt`, `writeback.qnt`, `queues.qnt` and `repair.qnt` name the rules
   they rest on as switches; with each switched off, TLC has to find a
   violation.
 - `replay`: `crates/tess-mbt` replays random runs of the model on the real

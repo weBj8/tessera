@@ -71,21 +71,21 @@ exhaust_repair() {
 exhaust_queues() { verify queues step 8880; }
 # The models turn on the rules they name: with these switched off, INVARIANT
 # has to break.
-broken() { # SPEC INVARIANT PORT RULE...
-	local spec=$1 inv=$2 port=$3 d rule rc=0
+broken() { # SPEC[:MODULE] INVARIANT PORT RULE...
+	local spec=${1%:*} main=${1#*:} inv=$2 port=$3 d rule rc=0
 	shift 3
 	d=$(mktemp -d)
 	cp "$root/specs/quint/$spec.qnt" "$d"
 	for rule in "$@"; do
-		grep -q "pure val $rule = true" "$d/$spec.qnt" || { echo "no rule $rule in $spec"; rc=1; }
-		sed -i "s/pure val $rule = true/pure val $rule = false/" "$d/$spec.qnt"
+		grep -q "\b$rule = true" "$d/$spec.qnt" || { echo "no rule $rule in $spec"; rc=1; }
+		sed -i "s/\b$rule = true/$rule = false/" "$d/$spec.qnt"
 	done
 	if [ $rc = 0 ]; then
-		(cd "$d" && quint verify "$spec.qnt" --step=step --invariant="$inv" \
+		(cd "$d" && quint verify "$spec.qnt" --main="$main" --step=step --invariant="$inv" \
 			--backend=tlc --server-endpoint="localhost:$port") >"$d/out" 2>&1 || true
 		grep -q '^\[violation\]' "$d/out" || { rc=1; tail -20 "$d/out"; }
 	fi
-	[ $rc = 0 ] && echo "ok    $spec without $*" || echo "FAIL  $spec holds without $*"
+	[ $rc = 0 ] && echo "ok    $main without $*" || echo "FAIL  $main holds without $*"
 	rm -rf "$d"
 	return $rc
 }
@@ -101,6 +101,11 @@ rules() {
 	for rule in PIECE_OFF REAPS_LEAVE_ONE; do
 		port=$((port + 1))
 		broken queues live $port $rule &
+		pids+=($!)
+	done
+	for rule in NONE_BEHIND MANAGER_WAITS RECORD_HOLDS BARRIER_LISTS INTENT_PAST_DOWN LISTED_FIRST LISTS_RECOVERING JOB_COMMITS MARKS_EXPIRE MANAGER_FIRST BEGIN_WAITS; do
+		port=$((port + 1))
+		broken repair:repairDataCrash safe $port $rule &
 		pids+=($!)
 	done
 	for p in "${pids[@]}"; do wait "$p" || rc=1; done

@@ -20,8 +20,6 @@ module repair {
   const CRASHES: int
   // A manager that has heard of a newer view grants nothing.
   const MANAGER_WAITS: bool
-  // A node that has heard of a newer view takes no token.
-  const TAKER_WAITS: bool
   // A write past a down disk opens a write intent, though it goes to one copy
   // only: its stale bit is not committed yet.
   const INTENT_PAST_DOWN: bool
@@ -50,7 +48,9 @@ module repair {
   const JOB_COMMITS: bool
   // The writes a failed node had open are listed for disks being repaired too.
   const LISTS_RECOVERING: bool
-  // Not needed, given the others (each may be switched on):
+  // Not needed, given the others:
+  // a node that has heard of a newer view takes no token;
+  const TAKER_WAITS: bool
   // a range token is given up after the stale bits of copies on disks that
   // are not down;
   const MARKS_FIRST: bool
