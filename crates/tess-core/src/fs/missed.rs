@@ -69,11 +69,33 @@ pub struct RepairRegion {
     pub inos: Vec<u64>,
 }
 
+/// A copy of a data block that missed a write, to be marked stale.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    pub ino: u64,
+    pub logical: u64,
+    pub at: Loc,
+    /// The disk's started repair generation then.
+    pub rgen: Option<u32>,
+}
+
+impl Mark {
+    /// Whether a repair of the disk began since the miss.
+    pub fn void(&self, geo: &super::geo::Geometry) -> bool {
+        let disk = super::split_disk(self.at.disk).0;
+        geo.disk(disk).ok().map(|d| rgens(d.rgen).0) != self.rgen
+    }
+}
+
 /// Missed-update state of a mount.
 #[derive(Default)]
 pub struct MissState {
     /// Misses not in this slot's list yet: `(disk, ino)`.
     pub pending: BTreeSet<(u32, u64)>,
+    /// This slot's list as it was last written.
+    pub list: BTreeSet<MissedEntry>,
+    /// `list` holds entries no commit has made durable yet.
+    pub unsaved: bool,
     /// This slot's list blocks, read when the journal was opened (a
     /// commit must not need tokens to find them); `None`: no list.
     pub blocks: Option<Vec<(BlockPtr, tess_format::block::Expect)>>,
@@ -181,12 +203,12 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
     }
 
     /// Add `new` misses to this slot's list, dropping retired entries.
-    /// Returns false if the journal has no list.
+    /// Returns the list and whether it changed.
     fn missed_flush(
         &mut self,
         new: &BTreeSet<(u32, u64)>,
         blocks: &[(BlockPtr, tess_format::block::Expect)],
-    ) -> Result<bool, FsError> {
+    ) -> Result<(BTreeSet<MissedEntry>, bool), FsError> {
         let slot = self.slot;
         let mut set: BTreeSet<MissedEntry> = BTreeSet::new();
         for (p, exp) in blocks {
@@ -252,14 +274,14 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             set.insert(MissedEntry { disk, rgen, ino: 0 });
         }
         if set == before {
-            return Ok(true);
+            return Ok((set, false));
         }
-        let all: Vec<MissedEntry> = set.into_iter().collect();
+        let all: Vec<MissedEntry> = set.iter().copied().collect();
         for (i, (p, exp)) in blocks.iter().enumerate() {
             let part: Vec<MissedEntry> = all.iter().skip(i * per).take(per).copied().collect();
             self.block_mut(p, exp, |pl| Ok(encode_table(pl, part.iter())?))?;
         }
-        Ok(true)
+        Ok((set, true))
     }
 
     /// The inodes on any slot's list with a current entry for `disk`;
@@ -438,11 +460,81 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             return Ok(());
         };
         let pending = core::mem::take(&mut self.miss.pending);
-        let r = self.run_untracked(|c| c.missed_flush(&pending, &blocks));
-        if r.is_err() {
-            self.miss.pending = pending;
+        match self.run_untracked(|c| c.missed_flush(&pending, &blocks)) {
+            Ok((list, changed)) => {
+                self.miss.list = list;
+                self.miss.unsaved |= changed;
+                Ok(())
+            }
+            Err(e) => {
+                self.miss.pending = pending;
+                Err(e)
+            }
         }
-        r.map(|_| ())
+    }
+
+    /// Hold the barrier for the misses recorded next, in the same hold of
+    /// the mount lock. A repair begins and reads the lists under the barrier
+    /// in `XW`: a miss recorded without it is on no list then, and nothing
+    /// tells this node of the repair (§12.4).
+    pub fn miss_begin(&mut self) -> Result<(), FsError> {
+        // One being taken away will do: it goes with every miss listed.
+        if self.holds_barrier() {
+            return Ok(());
+        }
+        // Untracked: a commit might wait for the very write that missed.
+        self.run_untracked(|c| c.need(super::ops::barrier_key(), tess_proto::types::Mode::Ro))
+    }
+
+    /// Whether a miss is on no list yet: the barrier cannot go.
+    pub(super) fn miss_unlisted(&self) -> bool {
+        self.miss.blocks.is_some()
+            && !self.is_read_only()
+            && (self.miss.unsaved
+                || self.miss.pending.iter().any(|&(disk, ino)| {
+                    let rgen = self.started_gen(disk).unwrap_or(0);
+                    ![ino, 0]
+                        .iter()
+                        .any(|&ino| self.miss.list.contains(&MissedEntry { disk, rgen, ino }))
+                }))
+    }
+
+    /// What this node knows of inode `ino`'s misses (tests): the disks not on
+    /// its list yet, those of copies to mark stale in the order missed, and
+    /// those listed.
+    pub fn miss_view(&self, ino: u64) -> (BTreeSet<u32>, Vec<u32>, BTreeSet<u32>) {
+        let on = |disk: u32| {
+            let rgen = self.started_gen(disk).unwrap_or(0);
+            [ino, 0]
+                .iter()
+                .any(|&ino| self.miss.list.contains(&MissedEntry { disk, rgen, ino }))
+        };
+        let disks = |v: &mut dyn Iterator<Item = (u32, u64)>, want: bool| {
+            v.filter(|&(d, i)| (i == ino || i == 0) && on(d) == want)
+                .map(|(d, _)| d)
+                .collect()
+        };
+        let pending = disks(&mut self.miss.pending.iter().copied(), false);
+        let listed = disks(&mut self.miss.list.iter().map(|e| (e.disk, e.ino)), true);
+        let mut marks = Vec::new();
+        for m in self.marks_due() {
+            if m.ino == ino && !marks.contains(&m.at.disk) {
+                marks.push(m.at.disk);
+            }
+        }
+        (pending, marks, listed)
+    }
+
+    /// Every slot's list as this mount reads it (tests).
+    pub fn missed_lists(&mut self) -> Result<Vec<MissedEntry>, FsError> {
+        self.ready()?;
+        self.run(|c| {
+            let mut out = Vec::new();
+            for slot in 0..c.geo.log_slots as u16 {
+                out.extend(c.missed_entries(slot)?.unwrap_or_default());
+            }
+            Ok(out)
+        })
     }
 
     /// Load the inodes a repair of `disk` visits (§12.7). Under the
@@ -514,7 +606,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         }
     }
 
-    fn started_gen(&self, disk: u32) -> Option<u32> {
+    pub(super) fn started_gen(&self, disk: u32) -> Option<u32> {
         self.geometry()?.disk(disk).ok().map(|d| rgens(d.rgen).0)
     }
 
@@ -566,11 +658,41 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         }
     }
 
+    /// A repair of `disk` that visits every inode instead ([`Fs::load_repair_scope`]).
+    /// Under the barrier in `XW` too: the node then has the view of the one
+    /// that began the repair, and writes to the disk.
+    pub fn repair_every_inode(&mut self, disk: u32) -> Result<(), FsError> {
+        self.ready()?;
+        self.run(|c| {
+            if c.locks.is_enabled() {
+                c.need(super::ops::barrier_key(), tess_proto::types::Mode::Xw)?;
+            }
+            Ok(())
+        })?;
+        let sgen = self.started_gen(disk).ok_or(FsError::Inval)?;
+        if !matches!(self.miss.scope, Some((d, g, None)) if d == disk && g == sgen) {
+            self.miss.scope = Some((disk, sgen, None));
+            self.miss.clear_repair_step_state();
+        }
+        Ok(())
+    }
+
     /// Start (`done` false) or complete a repair of disk `index`: raise
     /// its started repair generation, or set the completed one to it
-    /// (retiring older entries). Under the barrier in `XW`.
+    /// (retiring older entries). Under the barrier in `XW`. `Busy` unless
+    /// the disk is recovering here (a repair begun while this node still
+    /// skips the disk would retire the misses to come), or, to complete
+    /// one, up.
     pub fn repair_gen(&mut self, index: u32, done: bool) -> Result<(), FsError> {
         self.ready()?;
+        let refuse = if done {
+            self.alloc.is_down_not_recovering(index)
+        } else {
+            !self.alloc.is_recovering(index)
+        };
+        if refuse {
+            return Err(FsError::Busy);
+        }
         // From the generations this mount knows (updated once committed):
         // retries after a missing read set the same value.
         let g = self.geometry().ok_or(FsError::Stale)?.disk(index)?.rgen;

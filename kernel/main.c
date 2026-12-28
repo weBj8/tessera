@@ -317,22 +317,28 @@ void tess_view_refresh(void)
 {
 	struct tess_net_view *v, *old;
 	struct tess_peer_snap *ps;
-	u32 np, ns, i, j;
+	u32 np, cap, i, j;
 
 	lockdep_assert_held(&tm.lock);
 	if (!tm.node)
 		return;
-	v = kzalloc(sizeof(*v), GFP_NOFS);
-	ps = kcalloc(TESS_NET_VIEW_MAX_PEERS, sizeof(*ps), GFP_NOFS);
-	if (!v || !ps) {
-		kfree(v);
-		kfree(ps);
-		return;
+	old = rcu_dereference_protected(tm.view, lockdep_is_held(&tm.lock));
+	cap = (old ? old->n_peers : 0) + 8;
+	for (;;) {
+		v = kvzalloc(struct_size(v, peers, cap), GFP_NOFS);
+		ps = kvcalloc(cap, sizeof(*ps), GFP_NOFS);
+		if (!v || !ps) {
+			kvfree(v);
+			kvfree(ps);
+			return;
+		}
+		np = tess_node_peer_snap(tm.node, &v->epoch, &v->local, ps, cap);
+		if (np <= cap)
+			break;
+		cap = np;
+		kvfree(v);
+		kvfree(ps);
 	}
-	np = tess_node_peer_snap(tm.node, &v->epoch, &v->local, ps,
-				 TESS_NET_VIEW_MAX_PEERS);
-	if (np > TESS_NET_VIEW_MAX_PEERS)
-		np = TESS_NET_VIEW_MAX_PEERS;
 	v->n_peers = np;
 	for (i = 0; i < np; i++) {
 		v->peers[i].node = ps[i].node;
@@ -342,18 +348,10 @@ void tess_view_refresh(void)
 			v->peers[i].aux[j] = ps[i].aux[j];
 		atomic_set(&v->peers[i].rr, 0);
 	}
-	ns = min_t(u32, tess_node_n_nsds(tm.node), TESS_NET_VIEW_MAX_NSDS);
-	v->n_served = 0;
-	for (i = 0; i < ns; i++) {
-		if (tess_node_nsd_id(tm.node, i, v->served[v->n_served].nsd_id)) {
-			v->served[v->n_served].idx = i;
-			v->n_served++;
-		}
-	}
-	kfree(ps);
+	kvfree(ps);
 	old = rcu_replace_pointer(tm.view, v, lockdep_is_held(&tm.lock));
 	if (old)
-		kfree_rcu(old, rcu);
+		kvfree_rcu(old, rcu);
 }
 
 /* ---- parallel work and block copy jobs (§18.2) ------------------------- */
@@ -803,21 +801,24 @@ void tess_local_io_exit(void)
 		wake_up_all(&tm.local_io_wq);
 }
 
+/* There is a view `epoch`: no I/O starts before a lease of it (lease_valid). */
+void tess_view_seen(u64 epoch)
+{
+	s64 cur = atomic64_read(&tm.seen_epoch);
+
+	while ((s64)epoch > cur) {
+		if (atomic64_try_cmpxchg(&tm.seen_epoch, &cur, (s64)epoch))
+			break;
+	}
+}
+
 void tess_lease_self_fence(u64 epoch, bool verified)
 {
 	u64 l_ep;
 
 	if (!verified)
 		return;
-	{
-		s64 cur = atomic64_read(&tm.seen_epoch);
-
-		while ((s64)epoch > cur) {
-			if (atomic64_try_cmpxchg(&tm.seen_epoch, &cur,
-						 (s64)epoch))
-				break;
-		}
-	}
+	tess_view_seen(epoch);
 	l_ep = (u64)atomic64_read(&tm.lease_epoch);
 	if (epoch > l_ep && atomic64_read(&tm.lease_until) != 0) {
 		atomic64_set(&tm.lease_until, 0);
@@ -1175,8 +1176,9 @@ static void svc_wqs_destroy(void)
 		destroy_workqueue(tm.nsd_small_wq);
 	if (tm.svc_wq)
 		destroy_workqueue(tm.svc_wq);
-	/* No request is served any more. */
-	tess_refused_free();
+	/* No request is served any more (tessera_exit). */
+	tess_serving_free(tm.serving);
+	tm.serving = NULL;
 }
 
 static int __init tessera_init(void)
@@ -1212,12 +1214,9 @@ static int __init tessera_init(void)
 	atomic_set(&tm.local_io_inflight, 0);
 	init_waitqueue_head(&tm.local_io_wq);
 	spin_lock_init(&tm.serve_lock);
-	INIT_LIST_HEAD(&tm.active_serves);
 	init_waitqueue_head(&tm.serve_wq);
-	atomic64_set(&tm.serve_gen, 0);
 	atomic64_set(&tm.expels, 0);
 	atomic64_set(&tm.fenced_epoch, 0);
-	mutex_init(&tm.fence_drain_lock);
 	init_waitqueue_head(&tm.lease_wq);
 	atomic64_set(&tm.svc_hb, 0);
 	INIT_WORK(&tm.svc_hb_work, tess_svc_hb_fn);
@@ -1243,6 +1242,7 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_node;
 	}
+	tm.serving = tess_serving_new();
 	/* Serving and revokes sleep on disks and mounts: never on tm.wq,
 	 * which must keep delivering replies. */
 	tm.svc_wq = alloc_workqueue("tessera_svc",
@@ -1378,7 +1378,7 @@ free_node:
 	{
 		struct tess_net_view *old = rcu_replace_pointer(tm.view, NULL, 1);
 
-		kfree(old);
+		kvfree(old);
 	}
 	mutex_unlock(&tm.lock);
 	tess_node_free(tm.node);
@@ -1406,7 +1406,11 @@ static void __exit tessera_exit(void)
 	old = rcu_replace_pointer(tm.view, NULL, lockdep_is_held(&tm.lock));
 	tess_ctl_unlock();
 	if (old)
-		kfree_rcu(old, rcu);
+		kvfree_rcu(old, rcu);
+	/* A frame being received may still have a request served: it saw the
+	 * view, or the node before its shutdown. None does so from now on. */
+	synchronize_rcu();
+	flush_workqueue(tm.wq);
 	/* Requests still queued answer to a node that is shutting down. */
 	drain_workqueue(tm.dir_wq);
 	destroy_workqueue(tm.dir_wq);

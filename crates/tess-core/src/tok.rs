@@ -359,6 +359,9 @@ pub struct ShardRebuild {
     pub min_seq: u64,
     pub pending: alloc::collections::BTreeSet<NodeId>,
     pub blind: alloc::collections::BTreeSet<NodeId>,
+    /// Nodes that went into recovery since they reported, if they did: their
+    /// locks here are of before.
+    pub stale: alloc::collections::BTreeSet<NodeId>,
 }
 
 /// One independent token server shard (`0..64` partition or `64` FSM, §9.7).
@@ -375,6 +378,10 @@ pub struct TokShard {
     seqs: BTreeMap<[u8; 16], u64>,
     /// Failed or withdrawn nodes whose journal is being recovered (§15.1).
     recovering: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
+    /// Those of `recovering` this node itself saw restart, holding tokens
+    /// here, and the FSM has not asked about since: what it says of them may
+    /// be of a failure before (§15.2).
+    restarted: BTreeMap<[u8; 16], alloc::collections::BTreeSet<NodeId>>,
     /// Active rebuild for this shard (§15.2).
     rebuilding: BTreeMap<[u8; 16], ShardRebuild>,
     /// Minimum membership epoch accepted by `acquire_from` for this shard.
@@ -383,6 +390,8 @@ pub struct TokShard {
     views: BTreeMap<[u8; 16], u64>,
     /// Partition-local POSIX byte-range lock tables (§11.9).
     plocks: BTreeMap<[u8; 16], crate::plock::PlockTable>,
+    /// The lock requests handled last.
+    plock_order: BTreeMap<[u8; 16], crate::plock::PlockOrder>,
 }
 
 impl TokShard {
@@ -393,15 +402,55 @@ impl TokShard {
             served: BTreeMap::new(),
             seqs: BTreeMap::new(),
             recovering: BTreeMap::new(),
+            restarted: BTreeMap::new(),
             rebuilding: BTreeMap::new(),
             part_epoch: BTreeMap::new(),
             views: BTreeMap::new(),
             plocks: BTreeMap::new(),
+            plock_order: BTreeMap::new(),
         }
     }
 
     pub fn is_served(&self, fs: &[u8; 16]) -> bool {
         self.served.get(fs).copied().unwrap_or(true)
+    }
+
+    /// The rebuild of this shard's table, if it is not finished (tests).
+    pub fn rebuild_of(&self, fs: &[u8; 16]) -> Option<&ShardRebuild> {
+        self.rebuilding.get(fs)
+    }
+
+    /// Whether this shard serves `fs` and is at view `epoch`. A shard answers
+    /// only nodes at its own view (§15.1): the sender may have failed in a
+    /// later one, or the shard may be another node's.
+    pub fn serves_at(&self, fs: &[u8; 16], epoch: u64) -> bool {
+        self.served.get(fs) == Some(&true) && self.views.get(fs) == Some(&epoch)
+    }
+
+    /// Set or test a POSIX lock for `from` (§11.9); returns the lock in its
+    /// way. `Recovering` while the table waits for reports, which may name
+    /// others, or `from` is under recovery; and to a request to set one that is
+    /// older than another handled for its owner (`xid`).
+    pub fn plock_op(
+        &mut self,
+        fs: [u8; 16],
+        from: NodeId,
+        xid: u64,
+        test_only: bool,
+        lock: &tess_proto::msg::Plock,
+    ) -> Result<Option<(NodeId, tess_proto::msg::Plock)>, TessErr> {
+        if self.rebuilding.contains_key(&fs) || self.is_recovering(&fs, from) {
+            return Err(TessErr::Recovering);
+        }
+        if test_only {
+            return Ok(self.plock_table(fs).test(from, lock));
+        }
+        let order = self.plock_order.entry(fs).or_default();
+        if !order.is_new(from, lock, xid) {
+            return Err(TessErr::Recovering);
+        }
+        order.handled(from, lock, xid);
+        Ok(self.plock_table(fs).set(from, lock).err())
     }
 
     pub fn plock_table(&mut self, fs: [u8; 16]) -> &mut crate::plock::PlockTable {
@@ -415,6 +464,7 @@ impl TokShard {
     pub fn begin_rebuild(&mut self, fs: [u8; 16], members: &[NodeId]) {
         self.fss.remove(&fs);
         self.recovering.remove(&fs);
+        self.restarted.remove(&fs);
         self.part_epoch.remove(&fs);
         self.plocks.remove(&fs);
         self.served.insert(fs, true);
@@ -427,7 +477,7 @@ impl TokShard {
             ShardRebuild {
                 min_seq: 0,
                 pending,
-                blind: alloc::collections::BTreeSet::new(),
+                ..ShardRebuild::default()
             },
         );
     }
@@ -446,7 +496,11 @@ impl TokShard {
             self.fss.remove(&fs);
             self.part_epoch.remove(&fs);
             self.rebuilding.remove(&fs);
+            // Whom it kept out is not known any more when it is gained again.
+            self.recovering.remove(&fs);
+            self.restarted.remove(&fs);
             self.plocks.remove(&fs);
+            self.plock_order.remove(&fs);
             self.served.insert(fs, false);
             return false;
         }
@@ -460,6 +514,8 @@ impl TokShard {
             }
         }
         if !was_served {
+            // Marked while another node served it: that says nothing here.
+            self.recovering.remove(&fs);
             if epoch > 0 {
                 self.part_epoch.insert(fs, epoch);
             }
@@ -480,8 +536,10 @@ impl TokShard {
         self.part_epoch.remove(fs);
         self.views.remove(fs);
         self.recovering.remove(fs);
+        self.restarted.remove(fs);
         self.rebuilding.remove(fs);
         self.plocks.remove(fs);
+        self.plock_order.remove(fs);
     }
 
     fn finish_rebuild(&mut self, fs: [u8; 16]) {
@@ -882,11 +940,73 @@ impl TokShard {
     }
 
     pub fn freeze_recovery(&mut self, fs: [u8; 16], node: NodeId) -> bool {
+        if let Some(rb) = self.rebuilding.get_mut(&fs) {
+            rb.stale.insert(node);
+        }
         self.recovering.entry(fs).or_default().insert(node)
     }
 
     pub fn is_recovering(&self, fs: &[u8; 16], node: NodeId) -> bool {
         self.recovering.get(fs).is_some_and(|s| s.contains(&node))
+    }
+
+    /// `node` restarted: what it holds here waits for its journal. In
+    /// recovery already, it got nothing since, and the replay under way does.
+    fn saw_restart(&mut self, node: NodeId) {
+        self.forget_plock_order(node);
+        let mut fss: Vec<[u8; 16]> = Vec::new();
+        for fs in self.fss.keys().chain(self.plocks.keys()) {
+            if !self.is_recovering(fs, node)
+                && (self.holds_any(fs, node)
+                    || self.plocks.get(fs).is_some_and(|t| t.has_node(node)))
+            {
+                fss.push(*fs);
+            }
+        }
+        for fs in fss {
+            self.freeze_recovery(fs, node);
+            self.restarted.entry(fs).or_default().insert(node);
+        }
+    }
+
+    fn forget_plock_order(&mut self, node: NodeId) {
+        for o in self.plock_order.values_mut() {
+            o.forget(node);
+        }
+    }
+
+    fn forget_restart(&mut self, fs: &[u8; 16], node: NodeId) {
+        if let Some(s) = self.restarted.get_mut(fs) {
+            s.remove(&node);
+            if s.is_empty() {
+                self.restarted.remove(fs);
+            }
+        }
+    }
+
+    fn awaits_question(&self, fs: &[u8; 16], node: NodeId) -> bool {
+        self.restarted.get(fs).is_some_and(|s| s.contains(&node))
+    }
+
+    /// The FSM says that `node` was recovered: not from a restart seen here
+    /// that it has not asked about.
+    fn told_recovered(&mut self, fs: [u8; 16], node: NodeId) {
+        if !self.awaits_question(&fs, node) {
+            self.release(fs, node);
+        }
+    }
+
+    /// The FSM does not recover `node`, a member or not. It may not know of a
+    /// restart seen here.
+    fn not_recovering(&mut self, fs: [u8; 16], node: NodeId, member: bool) {
+        if self.awaits_question(&fs, node) {
+            return;
+        }
+        if member {
+            self.let_in(fs, node);
+        } else {
+            self.release(fs, node);
+        }
     }
 
     /// `node` is recovered, if this shard waits for that. If not, what it
@@ -906,19 +1026,32 @@ impl TokShard {
             return;
         };
         rb.blind.remove(&node);
+        if rb.stale.remove(&node)
+            && let Some(pt) = self.plocks.get_mut(&fs)
+        {
+            pt.drop_node(node);
+        }
         if let Some(r) = self.recovering.get_mut(&fs) {
             r.remove(&node);
         }
+        self.forget_restart(&fs, node);
         self.finish_rebuild(fs);
     }
 
     /// `node` begins its report: one from before, when it may have failed
     /// since, does not count any more.
     pub fn report_anew(&mut self, fs: [u8; 16], node: NodeId) {
-        let asked = |r: &ShardRebuild| r.pending.contains(&node);
-        if self.rebuilding.get(&fs).is_some_and(asked)
-            && let Some(keys) = self.fss.get_mut(&fs)
-        {
+        let Some(rb) = self.rebuilding.get_mut(&fs) else {
+            return;
+        };
+        if !rb.pending.contains(&node) {
+            return;
+        }
+        rb.stale.remove(&node);
+        if let Some(pt) = self.plocks.get_mut(&fs) {
+            pt.drop_node(node);
+        }
+        if let Some(keys) = self.fss.get_mut(&fs) {
             keys.retain(|_, st| {
                 st.holders.retain(|h| h.node != node);
                 !st.holders.is_empty() || st.waiter.is_some()
@@ -936,6 +1069,7 @@ impl TokShard {
     }
 
     pub fn recovered(&mut self, fs: [u8; 16], node: NodeId) {
+        self.forget_restart(&fs, node);
         if let Some(rb) = self.rebuilding.get_mut(&fs) {
             rb.blind.remove(&node);
             self.finish_rebuild(fs);
@@ -955,9 +1089,17 @@ impl TokShard {
                 !st.holders.is_empty() || st.waiter.is_some()
             });
         }
+        // Not the order of its lock requests: of a mount that withdrew some may
+        // still arrive (§11.9).
         if let Some(pt) = self.plocks.get_mut(&fs) {
             pt.drop_node(node);
         }
+    }
+
+    /// The mount of `fs` on `node` withdrew: no lock request of `node` up to
+    /// `xid` counts any more.
+    fn void_plocks(&mut self, fs: [u8; 16], node: NodeId, xid: u64) {
+        self.plock_order.entry(fs).or_default().void(node, xid);
     }
 
     pub fn holder_ranges(
@@ -1033,6 +1175,11 @@ impl TokServer {
         if let Some(slot) = self.shards.get_mut(idx) {
             *slot = Some(shard);
         }
+    }
+
+    /// The shard `key` belongs to (tests).
+    pub fn shard_for(&self, key: &TokenKey) -> Option<&TokShard> {
+        self.shard(shard_of_key(key))
     }
 
     #[inline]
@@ -1427,6 +1574,54 @@ impl TokServer {
         }
     }
 
+    /// [`TokShard::saw_restart`] on every shard.
+    pub fn saw_restart(&mut self, node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.saw_restart(node);
+        }
+    }
+
+    /// The FSM of `fs` knows of the last restart of `node`: it asks about it.
+    pub fn restart_known(&mut self, fs: &[u8; 16], node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.forget_restart(fs, node);
+        }
+    }
+
+    /// The view has `node` in another life now, or not at all: so does every
+    /// FSM in it.
+    pub fn view_knows(&mut self, node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.restarted.retain(|_, r| {
+                r.remove(&node);
+                !r.is_empty()
+            });
+            s.forget_plock_order(node);
+        }
+    }
+
+    /// No lock request of `node` in `fs` up to `xid` counts any more, on every
+    /// shard: the mount that sent them withdrew.
+    pub fn void_plocks(&mut self, fs: [u8; 16], node: NodeId, xid: u64) {
+        for s in self.all_shards_mut() {
+            s.void_plocks(fs, node, xid);
+        }
+    }
+
+    /// [`TokShard::told_recovered`] on every shard.
+    pub fn told_recovered(&mut self, fs: [u8; 16], node: NodeId) {
+        for s in self.all_shards_mut() {
+            s.told_recovered(fs, node);
+        }
+    }
+
+    /// [`TokShard::not_recovering`] on every shard.
+    pub fn not_recovering(&mut self, fs: [u8; 16], node: NodeId, member: bool) {
+        for s in self.all_shards_mut() {
+            s.not_recovering(fs, node, member);
+        }
+    }
+
     /// [`TokShard::report_anew`] on every shard.
     pub fn report_anew(&mut self, fs: [u8; 16], node: NodeId) {
         for s in self.all_shards_mut() {
@@ -1488,11 +1683,12 @@ impl TokServer {
             .is_some_and(|r| !r.pending.is_empty())
     }
 
-    /// Shards still waiting for reports ask all `members` (again).
-    pub fn await_all(&mut self, fs: &[u8; 16], members: &[NodeId]) {
+    /// Shards still waiting for reports ask all `members` (again); with
+    /// `untold`, also those that only wait for a recovery.
+    pub fn await_all(&mut self, fs: &[u8; 16], members: &[NodeId], untold: bool) {
         for s in self.all_shards_mut() {
             if let Some(rb) = s.rebuilding.get_mut(fs)
-                && !rb.pending.is_empty()
+                && (untold || !rb.pending.is_empty())
             {
                 rb.pending.extend(members);
             }
@@ -1561,17 +1757,13 @@ impl TokServer {
         &mut self,
         fs: [u8; 16],
         from: NodeId,
+        xid: u64,
         test_only: bool,
         lock: &tess_proto::msg::Plock,
-    ) -> Option<(NodeId, tess_proto::msg::Plock)> {
+    ) -> Result<Option<(NodeId, tess_proto::msg::Plock)>, TessErr> {
         let sid = shard_of_key(&TokenKey::Flock { ino: lock.ino });
-        let shard = self.shard_mut(sid)?;
-        let t = shard.plock_table(fs);
-        if test_only {
-            t.test(from, lock)
-        } else {
-            t.set(from, lock).err()
-        }
+        let shard = self.shard_mut(sid).ok_or(TessErr::Recovering)?;
+        shard.plock_op(fs, from, xid, test_only, lock)
     }
 
     /// Reinstall one reported POSIX lock into its owning shard (§15.2).
@@ -2340,6 +2532,11 @@ impl LocalTokBucket {
         }
     }
 
+    /// Whether `key` is held and recorded as an evicted inode's.
+    pub fn is_evicted_key(&self, key: &TokenKey) -> bool {
+        self.toks.contains_key(key) && self.evicted_set.contains(key)
+    }
+
     /// Drain up to `limit` reclaimable keys from this bucket's evicted-inode queue.
     pub fn pop_evicted(&mut self, limit: usize, idle: bool, out: &mut Vec<(TokenKey, bool)>) {
         let mut popped = 0;
@@ -3077,8 +3274,11 @@ impl TokClient {
     }
 
     /// Record a VFS-evicted user inode's held keys as preferred reclaim candidates (§9.5).
-    pub fn note_evicted_inode(&mut self, ino: u64) {
-        if ino < crate::fs::geo::sysino::FIRST_USER {
+    /// `cached`: an inode of the number is cached by now, whose dirty pages the
+    /// tokens may cover: nothing is recorded. One cached later pins its tokens
+    /// before it has pages, which takes them off the record.
+    pub fn note_evicted_inode(&mut self, ino: u64, cached: bool) {
+        if cached || ino < crate::fs::geo::sysino::FIRST_USER {
             return;
         }
         let keys = [
@@ -3094,6 +3294,11 @@ impl TokClient {
                 b.note_evicted_key(k);
             }
         }
+    }
+
+    /// [`LocalTokBucket::is_evicted_key`].
+    pub fn is_evicted_key(&self, key: &TokenKey) -> bool {
+        self.bucket(key).is_some_and(|b| b.is_evicted_key(key))
     }
 
     /// Select up to `max_pick` unpinned, non-revoking user-scope keys to
@@ -3666,14 +3871,6 @@ impl MetaRevokeSm {
         }
     }
 
-    fn kept_mode(held: Mode, want: Mode) -> Mode {
-        if (held as u8) < (want as u8) {
-            held
-        } else {
-            want
-        }
-    }
-
     /// Advance the metadata revoke state machine and return the next action.
     pub fn next(&mut self, inp: MetaRevokeInput) -> MetaRevokeStep {
         match self.stage {
@@ -3691,7 +3888,7 @@ impl MetaRevokeSm {
             }
             MetaRevokeStage::AfterBegin => {
                 self.held = inp.held;
-                self.keep = Self::kept_mode(inp.held, self.want_mode);
+                self.keep = crate::revoke::kept(inp.held, self.want_mode);
                 let must_commit = (self.held == Mode::Xw && (self.is_barrier || inp.needs_commit))
                     || (self.is_barrier && self.held != Mode::Nl);
                 self.need_commit = must_commit;
@@ -5108,7 +5305,7 @@ mod tests {
             seq += 1;
             if i >= 64 {
                 // Simulate VFS evicting older inodes as the walk advances.
-                c.note_evicted_inode(first + i - 64);
+                c.note_evicted_inode(first + i - 64, false);
             }
             if c.cached() > cap {
                 let want = c.cached() - target;
@@ -5134,7 +5331,7 @@ mod tests {
         let reopen = first + 5000;
         let kr = TokenKey::Range { ino: reopen };
         c.granted_range_at(kr, Mode::Ro, Range64::FULL, seq + 1, 0);
-        c.note_evicted_inode(reopen);
+        c.note_evicted_inode(reopen, false);
         assert_eq!(c.pin_range(&kr, Mode::Ro, Range64::FULL), Pin::Pinned);
         c.unpin_range(&kr, Mode::Ro, Range64::FULL);
         let picks = c.pick_reclaim(1024, usize::MAX, true, 4);
@@ -5142,6 +5339,27 @@ mod tests {
             !picks.keys.iter().any(|&(k, ev)| k == kr && ev),
             "re-pinned inode Range token must not be reclaimed as evicted"
         );
+    }
+
+    /// An eviction is noted some time later. By then the file may be cached
+    /// again and written: the token that covers its dirty pages stays.
+    #[test]
+    fn a_late_eviction_note_leaves_a_cached_inodes_range() {
+        let ino = crate::fs::geo::sysino::FIRST_USER;
+        let k = TokenKey::Range { ino };
+        let mut c = TokClient::new();
+        c.granted_range_at(k, Mode::Xw, Range64::FULL, 1, 0);
+        // Written, unpinned, its pages dirty, when the note comes.
+        assert_eq!(c.pin_range(&k, Mode::Xw, Range64::FULL), Pin::Pinned);
+        c.unpin_range(&k, Mode::Xw, Range64::FULL);
+        c.note_evicted_inode(ino, true);
+        let picks = c.pick_reclaim(1024, usize::MAX, true, 4);
+        assert!(!picks.keys.iter().any(|(p, _)| *p == k));
+        assert_eq!(c.mode(&k), Mode::Xw);
+        // Evicted again, it goes.
+        c.note_evicted_inode(ino, false);
+        let picks = c.pick_reclaim(1024, usize::MAX, true, 4);
+        assert!(picks.keys.contains(&(k, true)));
     }
 
     /// A client over its cap whose tokens are nearly all of cached inodes
@@ -5312,7 +5530,7 @@ mod tests {
         let now = c.pace.until_ms - 1;
         assert_eq!(c.pace.scan(now), 0);
         for i in 0..500 {
-            c.note_evicted_inode(first + i);
+            c.note_evicted_inode(first + i, false);
         }
         let mut went = 0;
         loop {

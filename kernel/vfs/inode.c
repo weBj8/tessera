@@ -318,8 +318,7 @@ int tess_refresh(struct inode *inode)
 	int err = TESS_RO_MISS;
 
 	/* Shared-read (&Fs) fast path (§11.2): runs in parallel across CPUs. */
-	if (!READ_ONCE(s->expelled) &&
-	    !(READ_ONCE(s->withdrawn) && s->errors_shutdown)) {
+	if (!tess_mount_refuses(s, TESS_WANT_READ)) {
 		unsigned int nofs = tess_rd_lock(s);
 
 		err = tess_fs_getattr_ro(s->fs, inode->i_ino, &a);
@@ -580,8 +579,7 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	}
 	/* Shared-read (&Fs) lookup fast path (§11.2). */
 	err = TESS_RO_MISS;
-	if (!READ_ONCE(s->expelled) &&
-	    !(READ_ONCE(s->withdrawn) && s->errors_shutdown)) {
+	if (!tess_mount_refuses(s, TESS_WANT_READ)) {
 		unsigned int nofs = tess_rd_lock(s);
 
 		gen = tess_dentry_gen(dir);
@@ -2097,6 +2095,7 @@ int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen)
 	struct tess_op *op;
 	unsigned int nofs;
 	bool dropped = false;
+	u32 step = TESS_FREE_LEAVE;
 	int err;
 
 	err = tess_pin_held(s, TESS_KEY_OPEN, ino, TESS_MODE_XW, false);
@@ -2117,8 +2116,10 @@ again:
 	err = TESS_RUN_C(s, op, nofs,
 			 tess_fs_getattr_for_change_c(s->fs, op, ino, &a),
 			 tess_fs_getattr_for_change(s->fs, ino, &a));
-	if (!err && (!gen || a.generation == gen) && !a.nlink) {
-		if (!dropped) {
+	if (!err)
+		step = tess_free_step(gen, a.generation, a.nlink, dropped);
+	if (!err && step != TESS_FREE_LEAVE) {
+		if (step == TESS_FREE_DROP_PAGES) {
 			/* Look up this node's cached copy of exact (ino, gen)
 			 * outside meta_rwsem before freeing any block or record
 			 * so its dirty pages cannot land on a reused inode. */
@@ -2370,16 +2371,12 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks)
 	struct tess_reap *r = kmalloc(sizeof(*r), GFP_NOFS);
 	unsigned long delay;
 	long left;
-	int err;
 
 	if (!r) {
-		struct tess_reap now = { .ino = ino, .gen = gen, .reg = reg,
-					 .blocks = blocks };
-
-		err = reap_one(s, &now);
-		if (err < 0)
-			pr_err("tessera: freeing inode %llu failed: %d\n", ino,
-			       err);
+		/* Not here: reaping waits for the file's inodes to leave the
+		 * cache, and the caller may be evicting one. */
+		pr_warn_ratelimited("tessera: no memory to free inode %llu; it is freed at the next mount\n",
+				    ino);
 		return;
 	}
 	r->ino = ino;
@@ -2484,8 +2481,7 @@ int tess_reap_commit(struct tess_sb *s)
 	for_each_set_bit(node, nodes, 256) {
 		int e = tess_dir_commit_node(s, node);
 
-		if (e && e != -EAGAIN && e != -ETIMEDOUT && e != -ENOTCONN &&
-		    e != -ECONNRESET && e != -EBUSY && e != TESS_ERECOVERING)
+		if (e && !tess_err_passes(e))
 			return e;
 	}
 	return 0;
@@ -2538,8 +2534,7 @@ void tess_shed(struct tess_sb *s)
 	int err;
 
 	tess_lock(s);
-	if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
-	    READ_ONCE(s->withdrawn)) {
+	if (tess_mount_refuses(s, TESS_WANT_BACKGROUND)) {
 		tess_unlock(s);
 		return;
 	}
@@ -2579,9 +2574,21 @@ void tess_tok_maybe_reclaim(struct tess_sb *s, int delta)
 		queue_work(tm.job_wq, &s->reclaim_work);
 }
 
+/* An inode of the number that may have pages: one evicted (I_CLEAR) has
+ * none left. Under the inode hash lock. */
+static int match_with_pages(struct inode *inode, u64 ino, void *found)
+{
+	if (inode->i_ino != ino ||
+	    (inode_state_read_once(inode) & I_CLEAR))
+		return 0;
+	*(bool *)found = true;
+	return -1;
+}
+
 static void drain_evict_ring(struct tess_sb *s)
 {
 	u64 batch[64];
+	u8 cached[64];
 	u32 n;
 
 	for (;;) {
@@ -2600,7 +2607,14 @@ static void drain_evict_ring(struct tess_sb *s)
 		if (!n)
 			break;
 		tess_tok_all_lock(s);
-		tess_fs_tok_note_evicted(s->fs, batch, n);
+		for (i = 0; i < n; i++) {
+			bool found = false;
+
+			find_inode_nowait(s->sb, batch[i], match_with_pages,
+					  &found);
+			cached[i] = found;
+		}
+		tess_fs_tok_note_evicted(s->fs, batch, cached, n);
 		tess_tok_all_unlock(s);
 	}
 }
@@ -2679,8 +2693,7 @@ void tess_tok_reclaim_work(struct work_struct *work)
 	bool more;
 
 	tess_lock(s);
-	if (!READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
-	    READ_ONCE(s->withdrawn)) {
+	if (tess_mount_refuses(s, TESS_WANT_BACKGROUND)) {
 		tess_unlock(s);
 		return;
 	}
@@ -2713,8 +2726,8 @@ void tess_tok_reclaim_work(struct work_struct *work)
 	}
 	drop = min_t(u32, cached - target, TESS_RECLAIM_BATCH);
 	went = reclaim_now(s, drop, &next);
-	if (next == TESS_RECLAIM_PAUSE || !READ_ONCE(s->mounted) ||
-	    READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+	if (next == TESS_RECLAIM_PAUSE ||
+	    tess_mount_refuses(s, TESS_WANT_BACKGROUND))
 		return;
 	if (next == TESS_RECLAIM_COMMIT) {
 		int err;
@@ -3406,9 +3419,9 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 	int err = 0;
 
 	tess_fg_touch();
-	if (unlikely(READ_ONCE(s->expelled) ||
-		     (READ_ONCE(s->withdrawn) && s->errors_shutdown)))
-		return -EIO;
+	err = tess_mount_refuses(s, TESS_WANT_READ);
+	if (err)
+		return err;
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	if (likely(!tess_is_snap_ino(dir->i_ino) &&

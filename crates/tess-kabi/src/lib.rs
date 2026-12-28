@@ -19,12 +19,20 @@
 
 extern crate alloc;
 
+pub mod copies;
 pub mod dir;
 pub mod fs;
 #[cfg(target_os = "none")]
 mod kernel;
+pub mod mount;
+pub mod retry;
+pub mod reuse;
+pub mod revoke;
+pub mod scrub;
+pub mod serve;
 pub mod svc;
 mod sync;
+pub mod writeback;
 
 /// A line in the kernel log (warning level); stderr on the host.
 pub(crate) fn log(s: &str) {
@@ -88,8 +96,9 @@ pub const TESS_ACT_REVOKE: u32 = 7;
 pub const TESS_ACT_SERVE: u32 = 8;
 
 /// Node `from` failed holding tokens of file system `fs_id` served here:
-/// replay its journal ([`fs::tess_fs_open_recovery`]) after the lease wait
-/// unless `mode` is 1 (it rebooted), then call [`tess_node_recovered`].
+/// replay its journal ([`fs::tess_fs_open_recovery`]) once the NSD servers have
+/// drained its requests, then call [`tess_node_recovered`]. `mode` 1: it
+/// restarted.
 pub const TESS_ACT_RECOVER: u32 = 9;
 /// Node `from` (a new token server) asks for the tokens held in file
 /// system `fs_id`: answer `(from, xid)` with [`fs::tess_fs_tok_report`]
@@ -178,6 +187,7 @@ pub const TESS_EIO: i32 = -5;
 /// Transient: the peer is down or the membership epoch is changing; retry.
 pub const TESS_EAGAIN: i32 = -11;
 pub const TESS_EBUSY: i32 = -16;
+pub const TESS_ETIMEDOUT: i32 = -110;
 /// A token holder failed and its journal is being recovered: retry.
 pub const TESS_ERECOVERING: i32 = -115;
 /// A token acquire for a directory operation: ship it to the metanode in
@@ -212,7 +222,8 @@ pub struct tess_action {
     pub key_ino: u64,
     pub ticket: u64,
     pub serve_op: u32,
-    pub nsd: u32,
+    /// The disk of `TESS_ACT_SERVE`.
+    pub nsd_id: [u8; 16],
     pub off: u64,
     /// The bytes `[range_start, range_end)` of a range key granted
     /// (`TESS_ACT_TOK_DONE`) or to give up (`TESS_ACT_REVOKE`), §9.2.
@@ -510,7 +521,7 @@ pub unsafe extern "C" fn tess_node_take_removed(
     let count = removed.len().min(cap);
     // SAFETY: caller guarantees `out` is writable for `cap >= count` elements.
     unsafe { core::ptr::copy_nonoverlapping(removed.as_ptr(), out, count) };
-    count as u32
+    removed.len() as u32
 }
 
 /// Decode a Wire-encoded `Lease` (`SET_LEASE`): time left and lease
@@ -682,6 +693,18 @@ pub unsafe extern "C" fn tess_node_tick(n: *mut tess_node, now_ns: u64) {
 pub unsafe extern "C" fn tess_node_view_behind(n: *const tess_node) -> bool {
     // SAFETY: caller contract.
     unsafe { n.as_ref() }.is_some_and(|n| n.svc.node().view_behind())
+}
+
+/// The daemon is about to install the view `epoch`, its disk states first
+/// ([`tess_core::net::Node::view_coming`]). 1: disk I/O waits from now on for
+/// a lease of that view; 0: nothing new.
+///
+/// # Safety
+/// `n` must be live and not in use elsewhere (`tm.lock`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_node_view_coming(n: *mut tess_node, epoch: u64) -> u8 {
+    // SAFETY: caller contract.
+    unsafe { node(n) }.map_or(0, |n| u8::from(n.svc.node_mut().view_coming(epoch)))
 }
 
 /// Register an accepted connection; returns its id.
@@ -953,7 +976,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
         key_ino: 0,
         ticket: 0,
         serve_op: 0,
-        nsd: 0,
+        nsd_id: [0; 16],
         off: 0,
         range_start: 0,
         range_end: u64::MAX,
@@ -1067,7 +1090,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
             xid,
             mem_epoch,
             op,
-            nsd,
+            nsd_id,
             off,
             len,
             data: d,
@@ -1084,7 +1107,7 @@ pub unsafe extern "C" fn tess_node_pop_action(n: *mut tess_node, out: *mut tess_
                 ServeOp::Settle => TESS_SERVE_SETTLE,
                 ServeOp::Discard => TESS_SERVE_DISCARD,
             };
-            r.nsd = nsd as u32;
+            r.nsd_id = nsd_id;
             r.off = off;
             r.size = u64::from(len);
             n.held = d;

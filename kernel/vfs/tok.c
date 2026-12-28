@@ -479,8 +479,7 @@ int tess_tok_acquire_counted(struct tess_sb *s, u32 key_type, u64 ino,
 
 	err = tess_tok_acquire(0, s->fs_id, key_type, ino, mode, want, got, seq,
 			       granted);
-	if (err == TESS_ERECOVERING || err == -EAGAIN || err == -ETIMEDOUT ||
-	    err == -ENOTCONN || err == -ECONNRESET)
+	if (err != -EBUSY && tess_err_passes(err))
 		err = -EIO;
 	atomic64_inc(&s->cnt.tok_acquires);
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
@@ -508,8 +507,7 @@ static int tok_acquire_x(struct tess_sb *s, u32 key_type, u64 ino, u32 mode,
 	atomic64_add(ktime_get_ns() - t0, &s->cnt.tok_acquire_ns);
 	if (!err && key_type == TESS_KEY_META && mode == TESS_MODE_XW)
 		atomic64_inc(&s->cnt.barrier_xw);
-	if (err == -EAGAIN || err == -EBUSY || err == TESS_ERECOVERING ||
-	    err == -ETIMEDOUT || err == -ENOTCONN || err == -ECONNRESET)
+	if (tess_err_passes(err))
 		err = tess_tok_acquire_counted(s, key_type, ino, mode, NULL,
 					       got, seq, NULL);
 	return err;
@@ -529,17 +527,21 @@ static int test_ino_gen(struct inode *inode, void *data)
 	return inode->i_ino == k->ino && inode->i_generation == k->gen;
 }
 
-static int test_ino_unseen(struct inode *inode, void *data)
+/*
+ * Never matches: leaves in `w->best` the inode with the highest generation
+ * below those visited.
+ */
+static int test_ino_best(struct inode *inode, void *data)
 {
 	struct tess_ino_walk *w = data;
-	int i;
 
-	if (inode->i_ino != w->ino)
-		return 0;
-	for (i = 0; i < w->n; i++)
-		if (w->seen[i] == inode->i_generation)
-			return 0;
-	return 1;
+	if (inode->i_ino == w->ino &&
+	    (!w->started || inode->i_generation < w->gen) &&
+	    (!w->best || inode->i_generation > w->best_gen)) {
+		w->best = inode;
+		w->best_gen = inode->i_generation;
+	}
+	return 0;
 }
 
 struct inode *tess_icached(struct tess_sb *s, u64 ino)
@@ -576,41 +578,52 @@ struct inode *tess_icached_gen(struct tess_sb *s, u64 ino, u32 gen)
 }
 
 /*
- * Next cached inode of number `w->ino` not visited yet (ilookup5), or NULL.
- * An old unlinked inode and a new one that reused its number can coexist in
- * the inode cache with different generations (§10.4).
+ * Next cached inode of number `w->ino`, or NULL: every one there is, the
+ * newest generation first. An old unlinked inode and a new one that reused
+ * its number can coexist in the inode cache (§10.4). Waits for one that is
+ * being freed (ilookup5).
  */
 struct inode *tess_icached_next(struct tess_sb *s, struct tess_ino_walk *w)
 {
-	struct inode *inode;
+	for (;;) {
+		struct ino_gen_key k = { .ino = w->ino };
+		struct inode *inode;
 
-	if (w->n >= ARRAY_SIZE(w->seen))
-		return NULL;
-	inode = ilookup5(s->sb, w->ino, test_ino_unseen, w);
-	if (inode)
-		w->seen[w->n++] = inode->i_generation;
-	return inode;
+		w->best = NULL;
+		ilookup5(s->sb, w->ino, test_ino_best, w);
+		if (!w->best)
+			return NULL;
+		w->started = true;
+		k.gen = w->gen = w->best_gen;
+		inode = ilookup5(s->sb, w->ino, test_ino_gen, &k);
+		if (inode)
+			return inode;
+	}
 }
 
-/* Non-blocking RCU variant of tess_icached_next (skips I_NEW). */
+/* tess_icached_next that never sleeps: skips inodes being made or freed. */
 struct inode *tess_icached_rcu_next(struct tess_sb *s, struct tess_ino_walk *w)
 {
-	while (w->n < ARRAY_SIZE(w->seen)) {
+	for (;;) {
 		struct inode *inode;
 
 		rcu_read_lock();
-		inode = find_inode_rcu(s->sb, w->ino, test_ino_unseen, w);
-		if (inode)
-			inode = igrab(inode);
+		w->best = NULL;
+		find_inode_rcu(s->sb, w->ino, test_ino_best, w);
+		if (!w->best) {
+			rcu_read_unlock();
+			return NULL;
+		}
+		w->started = true;
+		w->gen = w->best_gen;
+		inode = igrab(w->best);
 		rcu_read_unlock();
 		if (!inode)
-			return NULL;
-		w->seen[w->n++] = inode->i_generation;
+			continue;
 		if (!(inode_state_read_once(inode) & I_NEW))
 			return inode;
 		iput(inode);
 	}
-	return NULL;
 }
 
 static void range_added(struct tess_sb *s, u64 ino, const struct tess_brange *a)
@@ -1025,9 +1038,7 @@ int tess_range_tok_get_or_ship(struct tess_sb *s, u64 ino, u32 *node)
 				*node = (u32)seq;
 				return 1;
 			}
-			if (err == TESS_ERECOVERING || err == -EAGAIN ||
-			    err == -ETIMEDOUT || err == -ENOTCONN ||
-			    err == -ECONNRESET)
+			if (err != -EBUSY && tess_err_passes(err))
 				err = -EIO;
 			return err;
 		}
@@ -1296,11 +1307,9 @@ static int tok_pin(struct tess_sb *s, const struct tess_tokent *e)
 		long ev;
 		int r;
 
-		if (READ_ONCE(s->expelled))
-			return -EIO;
-		if (READ_ONCE(s->withdrawn) &&
-		    (e->mode == TESS_MODE_XW || s->errors_shutdown))
-			return s->errors_shutdown ? -EIO : -EROFS;
+		r = tess_mount_refuses(s, tess_want(e->mode));
+		if (r)
+			return r;
 		r = tess_tok_pin_key(s, e->key_type, e->ino, e->mode, &ev);
 		if (r == TESS_TOK_PINNED) {
 			if (tess_key_is_meta(e->key_type)) {
@@ -1418,11 +1427,9 @@ static int tok_pin_rd(struct tess_sb *s, const struct tess_tokent *e,
 		long ev;
 		int r;
 
-		if (READ_ONCE(s->expelled))
-			return -EIO;
-		if (READ_ONCE(s->withdrawn) &&
-		    (e->mode == TESS_MODE_XW || s->errors_shutdown))
-			return s->errors_shutdown ? -EIO : -EROFS;
+		r = tess_mount_refuses(s, tess_want(e->mode));
+		if (r)
+			return r;
 		r = tess_tok_pin_key(s, e->key_type, e->ino, e->mode, &ev);
 		if (r == TESS_TOK_PINNED) {
 			if (tess_key_is_meta(e->key_type)) {
@@ -1555,11 +1562,10 @@ void tess_pins_report(struct tess_sb *s, u32 key_type, u64 ino)
 
 int tess_meta_begin(struct tess_sb *s, u32 mode)
 {
-	if (READ_ONCE(s->expelled))
-		return -EIO;
-	if (READ_ONCE(s->withdrawn) &&
-	    (mode == TESS_MODE_XW || s->errors_shutdown))
-		return s->errors_shutdown ? -EIO : -EROFS;
+	int err = tess_mount_refuses(s, tess_want(mode));
+
+	if (err)
+		return err;
 	tess_lock(s);
 	return 0;
 }
@@ -1571,11 +1577,10 @@ void tess_meta_end(struct tess_sb *s)
 
 int tess_meta_begin_concurrent(struct tess_sb *s, u32 mode, unsigned int *nofsp)
 {
-	if (READ_ONCE(s->expelled))
-		return -EIO;
-	if (READ_ONCE(s->withdrawn) &&
-	    (mode == TESS_MODE_XW || s->errors_shutdown))
-		return s->errors_shutdown ? -EIO : -EROFS;
+	int err = tess_mount_refuses(s, tess_want(mode));
+
+	if (err)
+		return err;
 	*nofsp = tess_rd_lock(s);
 	return 0;
 }
@@ -1642,11 +1647,6 @@ void tess_mount_put(struct tess_sb *s)
 static int test_ino(struct inode *inode, void *data)
 {
 	return inode->i_ino == *(u64 *)data;
-}
-
-static u32 kept_mode(u32 held, u32 want)
-{
-	return held < want ? held : want;
 }
 
 /*
@@ -1801,7 +1801,6 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 {
 	u32 held, keep;
 	bool forget = false;
-	int err = 0;
 
 	if (q->key_type == TESS_KEY_FLOCK || q->key_type == TESS_KEY_OPEN) {
 		tess_revoke_at(q, "flock or open token");
@@ -1961,97 +1960,96 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 	 * coexist with different generations, §10.4). */
 	{
 		struct tess_ino_walk w = { .ino = q->key_ino };
+		struct tess_range_revoke r;
 		struct inode *inode;
 		u64 ino = q->key_ino;
 		loff_t lo = min_t(u64, q->rstart, LLONG_MAX);
 		loff_t hi = min_t(u64, q->rend, LLONG_MAX) - 1;
+		int err = 0;
+		u32 step;
 
 		tess_revoke_at(q, "waiting for range token users");
-		held = begin_revoke_range(s, q);
-		keep = kept_mode(held, q->mode);
-		if (keep == TESS_MODE_NL && held != TESS_MODE_NL)
+		r = tess_range_revoke_begin(begin_revoke_range(s, q), q->mode);
+		if (r.gone)
 			tess_range_gone_ino(s, ino);
 		tess_revoke_at(q, "writing back the bytes given up");
 		while ((inode = tess_icached_next(s, &w))) {
+			struct tess_inode *ti = TESS_I(inode);
+			u32 step = tess_range_visit(READ_ONCE(ti->dead), r.held,
+						    r.keep);
 			int ie = 0;
 
-			if (READ_ONCE(TESS_I(inode)->dead)) {
+			if (step == TESS_VISIT_WRITE && lo <= hi) {
+				bool stale;
+
+				ie = filemap_write_and_wait_range(
+					inode->i_mapping, lo, hi);
+				if (!ie && (inode_state_read_once(inode) &
+					    (I_DIRTY_ALL | I_SYNC))) {
+					struct writeback_control wbc = {
+						.sync_mode = WB_SYNC_ALL,
+					};
+
+					tess_revoke_at(q, "writing the inode");
+					ie = tess_write_inode(inode, &wbc);
+				}
+				/* Writeback marks it, or tells. */
+				stale = ie == -ESTALE || READ_ONCE(ti->dead);
+				if (!stale)
+					WRITE_ONCE(ti->size_valid, false);
+				step = tess_range_visit_written(stale, r.keep);
+			}
+			if (step == TESS_VISIT_DISCARD) {
+				WRITE_ONCE(ti->dead, true);
 				truncate_inode_pages(inode->i_mapping, 0);
 				iput(inode);
 				continue;
 			}
 			if (lo <= hi) {
-				if (held == TESS_MODE_XW) {
-					ie = filemap_write_and_wait_range(
-						inode->i_mapping, lo, hi);
-					if (!ie &&
-					    (inode_state_read_once(inode) &
-					     (I_DIRTY_ALL | I_SYNC))) {
-						struct writeback_control wbc = {
-							.sync_mode = WB_SYNC_ALL,
-						};
-
-						tess_revoke_at(q, "writing the inode");
-						ie = tess_write_inode(inode,
-								      &wbc);
-					}
-					if (ie == -ESTALE) {
-						WRITE_ONCE(TESS_I(inode)->dead,
-							   true);
-						truncate_inode_pages(
-							inode->i_mapping, 0);
-						ie = 0;
-						iput(inode);
-						continue;
-					}
-					WRITE_ONCE(TESS_I(inode)->size_valid,
-						   false);
-				}
-				WRITE_ONCE(TESS_I(inode)->size_fresh, false);
+				WRITE_ONCE(ti->size_fresh, false);
 				tess_revoke_at(q, "dropping the cached pages");
-				if (keep == TESS_MODE_NL) {
-					int tries, inv = 0;
-
-					for (tries = 0; tries < 16; tries++) {
-						inv = invalidate_inode_pages2_range(
-							inode->i_mapping,
-							lo >> PAGE_SHIFT,
-							hi >> PAGE_SHIFT);
-						if (inv != -EBUSY)
-							break;
-						cond_resched();
-						if (tries >= 4)
-							msleep(1);
-					}
-					if (!ie && inv)
-						ie = inv;
-				}
 			}
-			if (ie && !err)
-				err = ie;
+			if (step == TESS_VISIT_DROP && lo <= hi) {
+				int tries, inv = 0;
+
+				for (tries = 0; tries < 16; tries++) {
+					inv = invalidate_inode_pages2_range(
+						inode->i_mapping,
+						lo >> PAGE_SHIFT,
+						hi >> PAGE_SHIFT);
+					if (inv != -EBUSY)
+						break;
+					cond_resched();
+					if (tries >= 4)
+						msleep(1);
+				}
+				if (!ie && inv)
+					ie = inv;
+			}
+			tess_range_revoke_done(&r, ie);
 			iput(inode);
 		}
-		if (!err && s->write_cache &&
+		if (s->write_cache &&
 		    (atomic_read(&s->data_pending) > 0 ||
 		     atomic_read(&s->data_retires) > 0)) {
 			tess_revoke_at(q, "committing the write cache's retirement");
 			tess_lock(s);
-			if (tess_fs_data_in_log(s->fs))
-				err = TESS_RUN(s, tess_fs_sync_revoke(s->fs));
-			if (!err && tess_fs_data_in_log(s->fs)) {
-				tess_revoke_at(q, "checkpointing the write cache");
-				err = TESS_RUN(s, tess_fs_checkpoint(s->fs));
-			}
+			while ((step = tess_range_revoke_next(
+					&r, tess_fs_data_in_log(s->fs), err)) !=
+			       TESS_RANGE_END)
+				err = step == TESS_RANGE_COMMIT ?
+					TESS_RUN(s, tess_fs_sync_revoke(s->fs)) :
+					TESS_RUN(s, tess_fs_checkpoint(s->fs));
 			tess_unlock(s);
 		}
-		if (err)
-			pr_err("tessera: revoke of range %llu: %d\n", ino, err);
-		if (keep == TESS_MODE_NL && held != TESS_MODE_NL)
+		if (r.err)
+			pr_err("tessera: revoke of range %llu: %d\n", ino, r.err);
+		if (r.gone)
 			tess_range_gone_ino(s, ino);
-		tess_tok_end_revoke_range_key(s, ino, q->rstart, q->rend, keep,
+		tess_tok_end_revoke_range_key(s, ino, q->rstart, q->rend, r.keep,
 					      !atomic_read(&s->tok_inflight),
 					      q->ticket, seq);
-		*kept = keep;
+		*kept = r.keep;
 	}
 }
 
@@ -2134,8 +2132,7 @@ static noinline int tess_d_revalidate_slow(struct inode *dir,
 			return err;
 	}
 	/* Shared-read (&Fs) fast path before falling back to write-locked TESS_RUN_RD. */
-	if (!READ_ONCE(s->expelled) &&
-	    !(READ_ONCE(s->withdrawn) && s->errors_shutdown)) {
+	if (!tess_mount_refuses(s, TESS_WANT_READ)) {
 		unsigned int nofs = tess_rd_lock(s);
 
 		gen = tess_dentry_gen(dir);

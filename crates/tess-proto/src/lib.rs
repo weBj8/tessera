@@ -75,7 +75,8 @@ pub const PROTO_VERSION: u8 = 1;
 /// `DirDedup`, and durable `[[op]]` records (§18.4). Level 16: `Nsd/6`
 /// (`NsdDiscard`), cluster space reclamation jobs (`job_kind::TRIM`), and
 /// cron-scheduled automatic trim (`params.auto_trim`) (§13.5, §18.2, §18.4).
-pub const FEATURE_LEVEL: u32 = 16;
+/// Level 17: the boot id a node's incarnation belongs to (§14.3).
+pub const FEATURE_LEVEL: u32 = 17;
 /// Oldest committed level this build can run in (mixed-version window:
 /// N and N+1).
 pub const MIN_FEATURE_LEVEL: u32 = 1;

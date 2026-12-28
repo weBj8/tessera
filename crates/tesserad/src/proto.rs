@@ -136,6 +136,15 @@ pub enum JobCmd {
         node: u32,
         pubkey: Bytes,
     } = 10,
+    /// Module `boot` claims an incarnation of `node`, which was `inc` then
+    /// (§14.3, feature level 17); `claim`: `tess_core::join::Claim`. Unlike
+    /// the others it makes a new view.
+    Join {
+        node: u32,
+        inc: u32,
+        boot: u64,
+        claim: u8,
+    } = 11,
 }
 
 #[derive(Wire, Debug, Clone, PartialEq, Eq)]

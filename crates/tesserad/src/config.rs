@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tess_core::join::{Claim as JoinClaim, Entry, Owner};
 use tess_proto::ctl::{
     Endpoint, Member, Membership, MountDisk as CtlDisk, MountPrepare, ServeNsds, ServedNsd,
 };
@@ -113,7 +114,9 @@ pub struct AdminOp {
     /// Index into affected file systems during `NsdStart::Repair`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fs_cursor: u32,
-    /// View epoch to wait for before starting `NsdStart::Repair`.
+    /// `NsdStart::Repair`: view the file system manager must be in, with no
+    /// node to recover, before the repair of the file system begins (0: it
+    /// is, [`repair_clear`]).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub wait_epoch: u64,
     /// Failure description when `stage == Failed`.
@@ -213,6 +216,22 @@ const JOBS_KEPT: usize = 32;
 
 /// A chunk handed to a node: `(job id, fs, kind, arg, from, to)`.
 pub type JobChunk = (u64, String, u8, u32, u64, u64);
+
+/// Whether the repair of a disk of file system `fs` that is recovering since
+/// `view` may begin, from the status of the file system manager's module
+/// (§12.7). A recovery goes by the disk states of the view it began in: one
+/// begun before `view` lists writes for the disk that the repair would not
+/// find any more.
+pub fn repair_clear(st: &tess_proto::ctl::NodeStatus, fs: &[u8; 16], view: u64) -> bool {
+    st.epoch >= view
+        && st.ts.iter().any(|t| {
+            t.fs_id == *fs
+                && t.fsm
+                && !t.rebuilding
+                && t.blind.is_empty()
+                && t.recovering.is_empty()
+        })
+}
 
 impl ClusterConfig {
     /// Start a job; returns its id. At feature level 15+, a strictly higher-priority
@@ -940,6 +959,11 @@ pub const VIEW_EPOCH_LEVEL: u32 = 15;
 /// Feature level that adds `NsdDiscard`, `job_kind::TRIM`, and cron-scheduled
 /// automatic trim (`params.auto_trim`) (§13.5, §18.2, §18.4).
 pub const TRIM_LEVEL: u32 = 16;
+/// Feature level that records which module a node's incarnation belongs to
+/// (`node.boot`, `JobCmd::Join`, §14.3).
+pub const BOOT_LEVEL: u32 = 17;
+/// `node.boot` of an incarnation no module had yet.
+const NO_BOOT: &str = "0000000000000000";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -986,9 +1010,14 @@ pub struct NodeConfig {
     /// the membership pushed to the modules until it rejoins.
     #[serde(default, skip_serializing_if = "is_false")]
     pub down: bool,
-    /// Bumped on every rejoin after `down` (§14.3).
+    /// Raised when the node's module was started anew and on every rejoin
+    /// after `down` (§14.3).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub incarnation: u32,
+    /// Boot tag (16 hex digits) of the module `incarnation` belongs to;
+    /// zeros: no module had it; empty: not recorded (feature level 17).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot: String,
     /// Admin port of `tesserad` (default 1192).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_port: Option<u16>,
@@ -1007,6 +1036,19 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    /// What [`tess_core::join`] decides on.
+    pub fn join_entry(&self) -> Entry {
+        Entry {
+            down: self.down,
+            inc: self.incarnation,
+            owner: match u64::from_str_radix(&self.boot, 16) {
+                Ok(0) => Owner::Nobody,
+                Ok(b) => Owner::Module(b),
+                Err(_) => Owner::Unknown,
+            },
+        }
+    }
+
     /// Admin endpoint of the node's `tesserad` (same address as the data
     /// network in this build).
     pub fn admin(&self) -> SocketAddr {
@@ -1200,6 +1242,7 @@ impl ClusterConfig {
                     || a.manager != b.manager
                     || a.down != b.down
                     || a.incarnation != b.incarnation
+                    || a.boot != b.boot
                     || a.pubkey != b.pubkey
             })
         {
@@ -1352,6 +1395,11 @@ impl ClusterConfig {
                     "empty or duplicate node name {:?}",
                     n.name
                 )));
+            }
+            if !n.boot.is_empty()
+                && (n.boot.len() != NO_BOOT.len() || n.boot.bytes().any(|b| !b.is_ascii_hexdigit()))
+            {
+                return Err(invalid(format!("node {}: boot is not 16 hex digits", n.id)));
             }
             if n.data.port() == 0 || n.data.ip().is_unspecified() || !addrs.insert(n.data) {
                 return Err(invalid(format!("bad or duplicate data address {}", n.data)));
@@ -1589,6 +1637,10 @@ impl ClusterConfig {
         parse_hex16(&self.cluster.id)
     }
 
+    pub fn node(&self, id: u32) -> Option<&NodeConfig> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
     pub fn node_by_name(&self, name: &str) -> Option<&NodeConfig> {
         self.nodes.iter().find(|n| n.name == name)
     }
@@ -1691,6 +1743,11 @@ impl ClusterConfig {
             manager,
             down: false,
             incarnation: 0,
+            boot: if next.cluster.level >= BOOT_LEVEL {
+                NO_BOOT.to_owned()
+            } else {
+                String::new()
+            },
             admin_port: None,
             version: String::new(),
             level: 0,
@@ -1871,6 +1928,40 @@ impl ClusterConfig {
         }
         self.bump_view();
         Ok(())
+    }
+
+    /// Apply claim `c` of module `boot` for the incarnation of node `id`, made
+    /// when that was `inc` (§14.3). Returns the incarnation the module may
+    /// join under, or `None` if the claim came too late.
+    pub fn claim_incarnation(&mut self, id: u32, c: JoinClaim, inc: u32, boot: u64) -> Option<u32> {
+        let records = self.cluster.level >= BOOT_LEVEL;
+        let n = self.nodes.iter_mut().find(|n| n.id == id)?;
+        let mut e = n.join_entry();
+        if !tess_core::join::claim(&mut e, c, inc, boot) {
+            return None;
+        }
+        n.down = e.down;
+        n.incarnation = e.inc;
+        // An older build refuses a configuration with a field it does not
+        // know.
+        if records {
+            n.boot = format!("{boot:016x}");
+        }
+        Some(e.inc)
+    }
+
+    /// Apply a `JobCmd::Join`: [`Self::claim_incarnation`], and a new view if
+    /// that changed anything. Returns whether the incarnation is the module's.
+    pub fn apply_join(&mut self, id: u32, c: JoinClaim, inc: u32, boot: u64) -> bool {
+        let mut next = self.clone();
+        if next.claim_incarnation(id, c, inc, boot).is_none() {
+            return false;
+        }
+        if next != *self {
+            next.advance_epochs(self, self.cluster.epoch + 1);
+            *self = next;
+        }
+        true
     }
 
     /// Declare node `id` failed (§14.3): it leaves the membership, and the
@@ -2192,8 +2283,29 @@ impl ClusterConfig {
                 .filter(|n| !n.down && n.mounted.iter().any(|m| m == &op.target))
                 .map(|n| n.id)
                 .min(),
+            // The file system manager says when a repair may begin (§12.7).
+            AdminOpKind::NsdStart if op.stage == AdminOpStage::Repair && op.wait_epoch > 0 => self
+                .op_disk(op)
+                .and_then(|(f, _)| self.nodes.iter().find(|n| n.name == f.token_server))
+                .map(|n| n.id)
+                .or_else(|| self.auto_nsd_coordinator(&op.target)),
             AdminOpKind::NsdStart => self.auto_nsd_coordinator(&op.target),
         }
+    }
+
+    /// The file system `NsdStart` operation `op` is at, and the disk's index
+    /// in it (`None`: past the last).
+    pub fn op_disk(&self, op: &AdminOp) -> Option<(&FsConfig, u32)> {
+        self.filesystems
+            .iter()
+            .flat_map(|f| {
+                f.nsds()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, n)| *n == op.target && !f.is_removed(i + 1))
+                    .map(move |(i, _)| (f, i as u32 + 1))
+            })
+            .nth(op.fs_cursor as usize)
     }
 
     fn prune_ops(&mut self) {
@@ -2294,6 +2406,69 @@ impl ClusterConfig {
         });
         self.prune_ops();
         Ok(id)
+    }
+
+    /// Stage `Recovering` of `tess nsd start` (§12.7): the disk takes every
+    /// write from the view this makes on, which the repair waits for.
+    pub fn op_nsd_recovering(&mut self, op: u64) -> Result<(), ConfigError> {
+        let view = self.view_epoch();
+        let Some(o) = self
+            .ops
+            .iter_mut()
+            .find(|o| o.id == op && o.stage == AdminOpStage::Recovering)
+        else {
+            return Ok(());
+        };
+        let d = self
+            .nsds
+            .iter_mut()
+            .find(|d| d.name == o.target)
+            .ok_or_else(|| invalid(format!("no NSD {}", o.target)))?;
+        let back = d.state == NsdState::Down;
+        if back {
+            d.state = NsdState::Recovering;
+            d.down_reason = NsdDownReason::None;
+        }
+        o.stage = AdminOpStage::Repair;
+        o.fs_cursor = 0;
+        o.job_id = 0;
+        // Recovering already: every view since has it so, the current one too.
+        o.wait_epoch = view + u64::from(back);
+        Ok(())
+    }
+
+    /// The repair of the file system operation `op` is at may begin.
+    pub fn op_nsd_clear(&mut self, op: u64) {
+        if let Some(o) = self.ops.iter_mut().find(|o| o.id == op) {
+            o.wait_epoch = 0;
+        }
+    }
+
+    /// Operation `op` is done with file system number `at` of its disk's.
+    pub fn op_nsd_next_fs(&mut self, op: u64, at: u32) {
+        let view = self.view_epoch();
+        if let Some(o) = self.ops.iter_mut().find(|o| o.id == op)
+            && o.stage == AdminOpStage::Repair
+            && o.fs_cursor == at
+        {
+            o.fs_cursor += 1;
+            o.job_id = 0;
+            o.wait_epoch = view;
+        }
+    }
+
+    /// The jobs still active that repair disk `disk` of file system `fs`.
+    pub fn repair_jobs(&self, fs: &str, disk: u32) -> Vec<u64> {
+        self.jobs
+            .iter()
+            .filter(|j| {
+                j.fs == fs
+                    && j.kind == tess_proto::ctl::job_kind::REPAIR
+                    && j.arg & !tess_proto::ctl::REPAIR_ALL == disk
+                    && matches!(j.state, JobState::Running | JobState::Paused)
+            })
+            .map(|j| j.id)
+            .collect()
     }
 
     /// Give node `node` a log slot of file system `fs` (§14.1): the one it
@@ -2554,6 +2729,10 @@ impl ClusterConfig {
                     .map(socket_to_endpoint)
                     .collect(),
                 incarnation: n.incarnation,
+                boot: match n.join_entry().owner {
+                    Owner::Module(b) => b,
+                    Owner::Nobody | Owner::Unknown => 0,
+                },
                 pubkey,
             });
         }
@@ -3378,6 +3557,111 @@ mod tests {
         legacy.cluster.level = 14;
         legacy.cluster.view_epoch = 0;
         assert!(!legacy.to_toml().unwrap().contains("view_epoch"));
+    }
+
+    /// `tess nsd start` waits for the view that has the disk recovering, in
+    /// one update (a second one that corrected it could be lost), and a repair
+    /// job of an earlier start is found whatever it was to visit.
+    #[test]
+    fn nsd_start_waits_for_its_view_and_finds_old_repairs() {
+        use tess_proto::ctl::{REPAIR_ALL, job_kind};
+        for (state, bump) in [(NsdState::Down, 1), (NsdState::Recovering, 0)] {
+            let mut c = ClusterConfig::new("t", [0xcc; 16]);
+            c.add_node(Some(1), "n1", parse_endpoint("10.0.0.1").unwrap(), true)
+                .unwrap();
+            c.add_nsd(NsdConfig {
+                full_repair: false,
+                name: "d1".into(),
+                id: hex(&[0x11; 16]),
+                server: "n1".into(),
+                device: "/dev/vdb".into(),
+                fg: 1,
+                state,
+                down_reason: NsdDownReason::None,
+            })
+            .unwrap();
+            c.add_fs(FsConfig {
+                name: "fs0".into(),
+                id: hex(&[0x22; 16]),
+                log_slots: 4,
+                token_server: "n1".into(),
+                disks: vec!["d1".into()],
+                ..FsConfig::default()
+            })
+            .unwrap();
+            let id = c.op_submit_nsd_start("d1").unwrap();
+            let prev = c.clone();
+            c.op_nsd_recovering(id).unwrap();
+            c.advance_epochs(&prev, prev.cluster.epoch + 1);
+            assert_eq!(c.nsd("d1").unwrap().state, NsdState::Recovering);
+            let o = c.ops.iter().find(|o| o.id == id).unwrap();
+            assert_eq!(o.stage, AdminOpStage::Repair);
+            assert_eq!(o.wait_epoch, c.view_epoch());
+            assert_eq!(c.view_epoch(), prev.view_epoch() + bump);
+
+            let j = c
+                .job_submit("fs0", job_kind::REPAIR, 1 | REPAIR_ALL)
+                .unwrap();
+            assert_eq!(c.repair_jobs("fs0", 1), [j]);
+            assert!(c.repair_jobs("fs0", 2).is_empty());
+            c.job_cancel(j);
+            assert!(c.repair_jobs("fs0", 1).is_empty());
+
+            // Each file system's manager lets its repair begin, a node with
+            // it mounted begins it.
+            c.add_node(Some(2), "n2", parse_endpoint("10.0.0.2").unwrap(), true)
+                .unwrap();
+            c.nodes[1].mounted = vec!["fs0".into()];
+            let at = |c: &ClusterConfig| {
+                let o = c.ops.iter().find(|o| o.id == id).unwrap();
+                (c.op_coordinator(o), c.op_disk(o).map(|(_, i)| i))
+            };
+            assert_eq!(at(&c), (Some(1), Some(1)));
+            c.op_nsd_clear(id);
+            assert_eq!(at(&c), (Some(2), Some(1)));
+            c.op_nsd_next_fs(id, 0);
+            assert_eq!(at(&c), (Some(2), None));
+            assert!(c.ops[0].wait_epoch > 0, "the next one waits too");
+        }
+    }
+
+    /// No repair begins while a node is recovered by the disk states of a view
+    /// before the disk was recovering.
+    #[test]
+    fn a_repair_waits_for_the_manager_and_its_recoveries() {
+        use tess_proto::ctl::{NodeStatus, TsStatus};
+        let fs = [7; 16];
+        let ts = TsStatus {
+            fs_id: fs,
+            rebuilding: false,
+            pending: vec![],
+            blind: vec![],
+            recovering: vec![],
+            partitions: 1,
+            fsm: true,
+        };
+        let st = |epoch, ts| NodeStatus {
+            boot_id: [0; 16],
+            epoch,
+            local: 1,
+            peers: vec![],
+            cluster_id: [0; 16],
+            ts: vec![ts],
+            svc_heartbeat: 0,
+        };
+        assert!(repair_clear(&st(5, ts.clone()), &fs, 5));
+        assert!(!repair_clear(&st(4, ts.clone()), &fs, 5));
+        assert!(!repair_clear(&st(5, ts.clone()), &[8; 16], 5));
+        for f in [
+            |t: &mut TsStatus| t.recovering.push(3),
+            |t: &mut TsStatus| t.blind.push(3),
+            |t: &mut TsStatus| t.rebuilding = true,
+            |t: &mut TsStatus| t.fsm = false,
+        ] {
+            let mut t = ts.clone();
+            f(&mut t);
+            assert!(!repair_clear(&st(5, t), &fs, 5));
+        }
     }
 
     #[test]

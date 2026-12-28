@@ -129,12 +129,15 @@ pub enum IoReq {
     Zero { loc: Loc, len: u64, alt: Alts },
     /// Copy `len` bytes from `from` (or one of its copies `from_alt`) to
     /// `to` and its copies `alt` (copy-on-write, §16.1; migration).
+    /// `spare`: another copy of the block is good without these, so they may
+    /// all be on down disks; else one must be written.
     Copy {
         from: Loc,
         from_alt: Alts,
         to: Loc,
         alt: Alts,
         len: u64,
+        spare: bool,
     },
     /// Make previous writes to `disk` durable.
     Flush { disk: u32 },
@@ -157,6 +160,13 @@ pub const REPAIR_WINDOW: u32 = 64;
 /// in one call.
 pub const BULK_MAP_BLOCKS: u32 = 256;
 
+/// Whether a write to the block needs a write intent (§12.4a): it has more
+/// than one copy, though the write may go to one only. The others' stale
+/// bits, set as it was mapped, are not committed yet.
+fn has_copies(m: &super::bmap::Mapped) -> bool {
+    m.ptr.replicas().count() > 1
+}
+
 /// Write intent state of a mount or recovery handle (§12.4a).
 #[derive(Debug, Default)]
 struct IntentState {
@@ -169,6 +179,10 @@ struct IntentState {
     /// held their range token in XW, so it may have had writes in flight
     /// and nobody else writes them before the recovery is done.
     recover_files: alloc::collections::BTreeSet<u64>,
+    /// The write epoch the last commit was built in, and the last one a
+    /// commit built in it (or later) is durable of.
+    built: u32,
+    covered: u32,
     /// The intents found by the replay were resolved.
     resolved: bool,
     /// Some could not be (inode 0, or own journal at a shared mount):
@@ -328,6 +342,8 @@ pub struct Fs<L: LockBackend = CellLock> {
     /// sharded `Tx::commit_concurrent` applies, exclusive for atomic journal
     /// dirty-unit snapshots (`sync_begin`) and wide (>7 bucket) commits.
     pub(super) tx_commit_sem: alloc::boxed::Box<L::RwLock<()>>,
+    /// What concurrent operations are adding to the dirty metadata (§8.2).
+    room: super::room::Room,
     pub(super) jnl: Option<Journal>,
     /// Lazy commits (§8.6): [`Fs::set_lazy_home`].
     lazy_home: bool,
@@ -366,8 +382,11 @@ pub struct Fs<L: LockBackend = CellLock> {
     /// is marked stale (§12.7).
     io_owner: alloc::collections::BTreeMap<Loc, (u64, u64)>,
     cur_owner: Option<(u64, u64)>,
+    /// An operation whose changes must be durable before it is done
+    /// (`TxExtra::commit_first`) has made them, and is not done yet.
+    owes_commit: bool,
     /// Copies that missed a write, marked stale before the next commit.
-    missed: Vec<(u64, u64, Loc)>,
+    missed: Vec<super::missed::Mark>,
     /// Missed-update list state (§12.4).
     /// Boxed: `Fs` is built on the kernel stack (2 KiB frames).
     pub(super) miss: alloc::boxed::Box<super::missed::MissState>,
@@ -600,6 +619,7 @@ impl<L: LockBackend> Fs<L> {
             cache: alloc::boxed::Box::new(Cache::new(cache_bytes)),
             alloc: alloc::boxed::Box::default(),
             tx_commit_sem: alloc::boxed::Box::new(L::RwLock::new_in((), lock_class::TX_COMMIT)),
+            room: super::room::Room::default(),
             jnl: None,
             lazy_home: false,
             defer_commit: false,
@@ -612,6 +632,7 @@ impl<L: LockBackend> Fs<L> {
             queued_reads: 0,
             io_owner: alloc::collections::BTreeMap::new(),
             cur_owner: None,
+            owes_commit: false,
             missed: Vec::new(),
             miss: alloc::boxed::Box::default(),
             miss_forgot: false,
@@ -2091,8 +2112,24 @@ impl<L: LockBackend> Fs<L> {
         // Clearing `HAS_CSUM` must commit to the journal before returning write
         // targets or issuing partial-block zeroing (§7.6); wait for any open
         // async commit first so `self.sync()` below can run.
-        if tx.csum_cleared() && self.commit_open.is_some() && err.is_none() {
+        if tx.commit_first() && self.commit_open.is_some() && err.is_none() {
             err = Some(FsError::NeedCommit);
+        }
+        // Below the threshold, but too big for what is dirty already.
+        let adds = tx.bytes();
+        let mut crowded = false;
+        if let Some(j) = self.jnl.as_ref()
+            && !self.folding
+            && err.is_none()
+            && adds > 0
+        {
+            let dirty = || self.cache.dirty_bytes() as u64;
+            crowded = !self.room.take(adds, j.bytes(), dirty);
+            if crowded {
+                err = Some(FsError::NeedCommit);
+            } else {
+                self.room.added(adds);
+            }
         }
         match err {
             None => {
@@ -2117,6 +2154,7 @@ impl<L: LockBackend> Fs<L> {
                         to: c.to,
                         alt: c.alt,
                         len: c.len,
+                        spare: c.spare,
                     });
                 }
                 for (loc, alt, data) in eff.data {
@@ -2126,8 +2164,15 @@ impl<L: LockBackend> Fs<L> {
                 self.alloc.quarantine(&eff.freed);
                 self.alloc.allocated(eff.allocated);
                 self.alloc.allocated_on(&eff.allocated_disks);
-                if eff.csum_cleared && self.jnl.is_some() {
-                    self.sync()?;
+                self.owes_commit |= eff.commit_first;
+                if self.owes_commit && !self.folding && self.jnl.is_some() {
+                    // The commit may have to read first: the operation runs
+                    // again then, and changes nothing the second time.
+                    self.owes_commit = false;
+                    if let Err(e) = self.sync() {
+                        self.owes_commit = true;
+                        return Err(e);
+                    }
                 }
                 for (loc, alt, len) in eff.post_zero {
                     self.forget_zeroed(loc, len);
@@ -2145,7 +2190,8 @@ impl<L: LockBackend> Fs<L> {
                 self.alloc.rollback_segs_added(0);
                 // Out of space while freed blocks wait for the commit that
                 // makes their freeing durable: commit, then run again.
-                if e == FsError::NoSpace && self.alloc.has_quarantined() && !read_only {
+                let full = e == FsError::NoSpace && self.alloc.has_quarantined() && !read_only;
+                if full || crowded && !self.defer_commit {
                     self.sync()?;
                     err = Some(FsError::Need);
                 }
@@ -2172,6 +2218,7 @@ impl<L: LockBackend> Fs<L> {
             && !self.reload
             && self.removed.is_empty()
             && !self.alloc.has_down()
+            && !self.owes_commit
     }
 
     /// Queue uncached reads collected in `op.wanted` into `op.queue`,
@@ -2441,7 +2488,7 @@ impl<L: LockBackend> Fs<L> {
             // their disk I/O under exclusive `meta_rwsem` before any peer
             // thread, commit, or token revoke can observe the new pointer.
             if (ifile_changed
-                || tx.csum_cleared()
+                || tx.commit_first()
                 || !tx.zero.is_empty()
                 || !tx.copy.is_empty()
                 || !tx.data.is_empty()
@@ -2453,6 +2500,15 @@ impl<L: LockBackend> Fs<L> {
                 }
                 err = Some(FsError::NeedExcl);
             }
+            // Others may have passed the threshold with it.
+            let adds = tx.bytes();
+            if let Some(j) = self.jnl.as_ref().filter(|_| err.is_none() && adds > 0)
+                && !self
+                    .room
+                    .take(adds, j.bytes(), || self.cache.dirty_bytes() as u64)
+            {
+                err = Some(FsError::NeedCommit);
+            }
 
             match err {
                 None => {
@@ -2461,6 +2517,9 @@ impl<L: LockBackend> Fs<L> {
                     } else {
                         tx.commit_concurrent(&self.cache, &self.locks, &self.tx_commit_sem)
                     };
+                    if adds > 0 && self.jnl.is_some() {
+                        self.room.added(adds);
+                    }
                     drop(exclusive_guard);
                     match commit_res {
                         Ok(eff) => {
@@ -2483,6 +2542,7 @@ impl<L: LockBackend> Fs<L> {
                                     to: cp.to,
                                     alt: cp.alt,
                                     len: cp.len,
+                                    spare: cp.spare,
                                 });
                             }
                             for (loc, alt, data) in eff.data {
@@ -3097,7 +3157,7 @@ impl<L: LockBackend> Fs<L> {
                         q.clear_data_csum();
                         Ok(q)
                     })?;
-                    c.tx.x().csum_cleared = true;
+                    c.tx.x().commit_first = true;
                     cleared = true;
                 }
             }
@@ -3692,7 +3752,7 @@ impl<L: LockBackend> Fs<L> {
                 Ok(_) => return Some(Err(FsError::Stale)),
                 Err(_) => return None,
             };
-            if expected_gen != 0 && d.generation != expected_gen {
+            if !crate::reuse::is_current(expected_gen, d.generation) {
                 return Some(Err(FsError::Stale));
             }
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -3739,7 +3799,7 @@ impl<L: LockBackend> Fs<L> {
                 Ok(_) => return Some(Err(FsError::Stale)),
                 Err(_) => return None,
             };
-            if expected_gen != 0 && d.generation != expected_gen {
+            if !crate::reuse::is_current(expected_gen, d.generation) {
                 return Some(Err(FsError::Stale));
             }
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -4132,7 +4192,7 @@ impl<L: LockBackend> Fs<L> {
     pub fn missed_copy(&mut self, at: Loc, len: u64) {
         match self.cur_owner {
             Some((ino, l)) => {
-                self.missed.push((ino, l, at));
+                self.note_mark(ino, l, at);
                 self.miss_at(at, ino);
             }
             // Metadata (§12.4): no stale bit, no known owner; a write may
@@ -4144,7 +4204,7 @@ impl<L: LockBackend> Fs<L> {
     /// Copy `at` of data block `logical` of `ino` missed a write the
     /// embedder made (§12.7): marked stale before the next commit.
     pub fn missed_data(&mut self, ino: u64, logical: u64, at: Loc) {
-        self.missed.push((ino, logical, at));
+        self.note_mark(ino, logical, at);
         self.miss_at(at, ino);
     }
 
@@ -4154,16 +4214,41 @@ impl<L: LockBackend> Fs<L> {
         !self.missed.is_empty()
     }
 
+    /// The marks not void.
+    pub(super) fn marks_due(&self) -> impl Iterator<Item = &super::missed::Mark> {
+        let geo = self.geo.as_ref();
+        self.missed
+            .iter()
+            .filter(move |m| geo.is_some_and(|g| !m.void(g)))
+    }
+
+    fn note_mark(&mut self, ino: u64, logical: u64, at: Loc) {
+        let rgen = self.started_gen(super::split_disk(at.disk).0);
+        self.missed.push(super::missed::Mark {
+            ino,
+            logical,
+            at,
+            rgen,
+        });
+    }
+
     fn mark_missed(&mut self) -> Result<(), FsError> {
         if self.missed.is_empty() || self.is_read_only() {
             return Ok(());
         }
         let v = core::mem::take(&mut self.missed);
         let r = self.run(|c| {
-            for (ino, l, at) in &v {
+            for m in &v {
+                // A repair of the disk began since: it rewrites the copy
+                // (or has), which a mark would then hide from readers for
+                // good. (Looked up inside the transaction: it holds the
+                // barrier, so the disk table is up to date.)
+                if m.void(c.geo) {
+                    continue;
+                }
                 // (and on the missed-update list, below)
                 // A file deleted meanwhile has nothing left to mark.
-                match c.mark_stale_at(*ino, *l, *at) {
+                match c.mark_stale_at(m.ino, m.logical, m.at) {
                     Ok(()) | Err(FsError::NoEnt | FsError::Stale | FsError::Inval) => {}
                     Err(e) => return Err(e),
                 }
@@ -4173,8 +4258,10 @@ impl<L: LockBackend> Fs<L> {
         if r.is_err() {
             self.missed = v;
         } else {
-            for (ino, _, at) in &v {
-                self.miss_at(*at, *ino);
+            for m in &v {
+                if self.geo.as_ref().is_some_and(|g| !m.void(g)) {
+                    self.miss_at(m.at, m.ino);
+                }
             }
         }
         r
@@ -6658,13 +6745,16 @@ impl<L: LockBackend> Fs<L> {
             return Err(FsError::Inval);
         }
         self.ready()?;
+        let mut copies = false;
         let r = self.run(|c| {
             let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
             let sub = c.geo.sub_size() as u32;
-            match c.bmap_bytes(ino, logical, how, need_bytes)? {
+            let m = c.bmap_bytes(ino, logical, how, need_bytes)?;
+            copies = m.as_ref().is_some_and(has_copies);
+            match m {
                 // `.3`: unwritten, so the caller calls `written` after.
                 Some(m) if how == Create::Whole => {
                     let (l, a) = c.locs(&m.ptr)?;
@@ -6684,8 +6774,8 @@ impl<L: LockBackend> Fs<L> {
         // A write to a block with copies: its intent first (§12.4a). A
         // whole block written into unwritten space needs none.
         if how != Create::No
-            && let Some((_, a, _, flag)) = &r
-            && !a.is_none()
+            && copies
+            && let Some((_, _, _, flag)) = &r
             && !(how == Create::Whole && *flag)
         {
             self.note_intents(ino, core::iter::once(logical))?;
@@ -6709,6 +6799,8 @@ impl<L: LockBackend> Fs<L> {
             if self.commit_open.is_some() {
                 return Err(FsError::NeedCommit);
             }
+            self.list_misses(self.defer_commit)?;
+            let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
             let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
             let ios = j.intent_group(geo)?;
             self.intent.groups += 1;
@@ -6719,10 +6811,19 @@ impl<L: LockBackend> Fs<L> {
 
     /// The data writes of every write epoch before the current one are
     /// done (the embedder counts them, §12.4a): close the write intents
-    /// last used then. The next group leaves them out.
-    /// Returns the new epoch (0: no journal).
+    /// last used then. The next group leaves them out. Not without a commit
+    /// since the epoch began: a stale bit set as a write of the previous
+    /// one was mapped is told of by the intent until then.
+    /// Returns the current epoch (0: no journal).
     pub fn intent_rotate(&mut self) -> u32 {
-        self.jnl.as_mut().map_or(0, |j| j.intent_rotate())
+        let covered = self.intent.covered;
+        self.jnl.as_mut().map_or(0, |j| {
+            if covered == j.epoch() {
+                j.intent_rotate()
+            } else {
+                j.epoch()
+            }
+        })
     }
 
     /// A recovery handle: the files whose range token the failed node held
@@ -6732,11 +6833,12 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// Resolve the write intents the replay found (§12.4a): their inodes
-    /// go on the slot's missed-update list for every down disk (the
-    /// repair rewrites every copy there of a listed inode), and the
-    /// blocks' copies on up disks are made to agree (the first fresh copy
-    /// on an up disk copied over the others). No metadata changes: a
-    /// recovery handle holds no token. Runs once per mount or recovery.
+    /// go on the slot's missed-update list for every disk that is down or
+    /// being repaired (the repair rewrites every copy there of a listed
+    /// inode), and the blocks' copies on up disks are made to agree (the
+    /// first fresh copy on an up disk copied over the others). No metadata
+    /// changes: a recovery handle holds no token. Runs once per mount or
+    /// recovery.
     /// Out of line: the mount steps are inlined into `tess_fs_mount`
     /// (kernel frame limit).
     #[inline(never)]
@@ -6753,10 +6855,12 @@ impl<L: LockBackend> Fs<L> {
             self.intent.resolved = true;
             return Ok(());
         }
-        let down: Vec<u32> = self
-            .alloc
-            .down_snapshot()
-            .into_iter()
+        // A disk being repaired missed the writes from before it came back
+        // like one still down: the repair finds their files by the lists.
+        let missed_by = self.alloc.down_snapshot();
+        let down: Vec<u32> = missed_by
+            .iter()
+            .copied()
             .filter(|d| self.alloc.is_down_not_recovering(*d))
             .collect();
         let copy = self.recover || !self.locks.is_enabled();
@@ -6808,6 +6912,7 @@ impl<L: LockBackend> Fs<L> {
                             to: *to,
                             alt,
                             len: u64::from(m.ptr.nsub) * sub,
+                            spare: true,
                         });
                     }
                 }
@@ -6824,7 +6929,7 @@ impl<L: LockBackend> Fs<L> {
         }
         self.queue.extend(r);
         for &(ino, _, _) in &found {
-            for d in &down {
+            for d in &missed_by {
                 self.miss.pending.insert((*d, ino));
             }
         }
@@ -7028,6 +7133,8 @@ impl<L: LockBackend> Fs<L> {
         // producer that fills the journal. A shorter one is a small file,
         // or a file's tail, and waits no sooner than anything else.
         self.bulk = n >= BULK_MAP_BLOCKS;
+        // Blocks with copies overwritten in place need their intent.
+        let mut over = Vec::new();
         let out = self.run(|c| {
             let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -7037,20 +7144,23 @@ impl<L: LockBackend> Fs<L> {
             for b in first..first.saturating_add(u64::from(n)) {
                 let m = c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?;
                 let (l, a) = c.locs(&m.ptr)?;
+                if intents && !m.unwritten && has_copies(&m) {
+                    over.push(b);
+                }
                 out.push((l, a, m.unwritten));
+            }
+            // The writer's intents tell of the copies it writes. Those it
+            // is not told of are stale by this node's word alone: that is
+            // durable before the writer hears of the others.
+            let x = c.tx.x();
+            if !intents && x.marked_stale {
+                x.commit_first = true;
             }
             Ok(out)
         });
         self.bulk = false;
         let out = out?;
-        // Blocks with copies overwritten in place need their intent.
-        let over: Vec<u64> = out
-            .iter()
-            .zip(first..)
-            .filter(|((_, a, unwritten), _)| !a.is_none() && !*unwritten)
-            .map(|(_, b)| b)
-            .collect();
-        if intents && !over.is_empty() {
+        if !over.is_empty() {
             self.note_intents(ino, over.into_iter())?;
         }
         Ok(out)
@@ -7206,7 +7316,7 @@ impl<L: LockBackend> Fs<L> {
                         q.clear_data_csum();
                         Ok(q)
                     })?;
-                    c.tx.x().csum_cleared = true;
+                    c.tx.x().commit_first = true;
                     cleared = true;
                 }
             }
@@ -7928,8 +8038,11 @@ impl<L: LockBackend> Fs<L> {
     }
 
     fn sync_inner(&mut self, mark_missed: bool) -> Result<(), FsError> {
-        if let Some((ios, prune_tail)) = self.commit_build(false, mark_missed)? {
+        let built = self.commit_build(false, mark_missed)?;
+        self.intent.covered = self.epoch();
+        if let Some((ios, prune_tail)) = built {
             self.queue.extend(ios);
+            self.miss.unsaved = false;
             self.cache.mark_all_clean();
             if let Some(t) = prune_tail {
                 self.replay_keys.retain(|_, lsn| *lsn >= t);
@@ -7961,6 +8074,11 @@ impl<L: LockBackend> Fs<L> {
         self.sync_begin_inner(false, false)
     }
 
+    /// The current write epoch (0: no journal).
+    fn epoch(&self) -> u32 {
+        self.jnl.as_ref().map_or(0, Journal::epoch)
+    }
+
     fn sync_begin_inner(
         &mut self,
         full: bool,
@@ -7968,7 +8086,10 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<Option<CommitIo>, FsError> {
         let lsn = self.jnl.as_ref().map_or(0, Journal::next_seq);
         let prev_from = self.jnl.as_ref().and_then(Journal::replay_from);
-        let Some((ios, prune_tail)) = self.commit_build(full, mark_missed)? else {
+        let built = self.commit_build(full, mark_missed)?;
+        self.intent.built = self.epoch();
+        let Some((ios, prune_tail)) = built else {
+            self.intent.covered = self.intent.built;
             return Ok(None);
         };
         // The pieces it logs are home only after its I/O (§8.6).
@@ -8000,6 +8121,7 @@ impl<L: LockBackend> Fs<L> {
             self.why = "checkpoint with uncommitted metadata";
             return Err(FsError::Inval);
         }
+        self.list_misses(true)?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let ios = j.checkpoint(geo)?;
@@ -8042,6 +8164,8 @@ impl<L: LockBackend> Fs<L> {
             if let Some(j) = self.jnl.as_mut() {
                 j.release();
             }
+            self.miss.unsaved = false;
+            self.intent.covered = self.intent.built;
             let freed = self.alloc.release_committing();
             self.forget_freed(freed);
         } else {
@@ -8091,6 +8215,7 @@ impl<L: LockBackend> Fs<L> {
         if j.data_bytes() as u64 + len > j.bytes() / 4 || j.has_new_block(ino, logical) {
             return Ok(None);
         }
+        let mut copies = false;
         let mapped = self.run(|c| {
             let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
@@ -8118,6 +8243,7 @@ impl<L: LockBackend> Fs<L> {
                         let m = c
                             .bmap_bytes(ino, logical, Create::Data, (off + len) as u32)?
                             .ok_or(FsError::Io)?;
+                        copies = has_copies(&m);
                         let (l, a) = c.locs(&m.ptr)?;
                         Ok(Some((l, a, false, false)))
                     }
@@ -8163,7 +8289,7 @@ impl<L: LockBackend> Fs<L> {
         let Some((loc, alt, new_block, zero_rest)) = mapped else {
             return Ok(None);
         };
-        if !new_block && !alt.is_none() {
+        if !new_block && copies {
             self.note_intents(ino, core::iter::once(logical))?;
         }
         let (loc, alt) = (Loc::new(loc.disk, loc.off + off), alt.shifted(off));
@@ -8215,6 +8341,24 @@ impl<L: LockBackend> Fs<L> {
     pub fn data_retired(&mut self, id: u64) {
         if let Some(j) = self.jnl.as_mut() {
             j.retire(id);
+        }
+    }
+
+    /// A copy of a commit's home writes may miss them (its disk went down
+    /// since the commit was built), which is known only once they ran: the
+    /// journal then tells of the commit until the miss is listed (§12.4).
+    /// Called before a group that lets go of it: what is not listed yet is
+    /// committed here, or by the embedder (`defer`).
+    #[inline(never)]
+    fn list_misses(&mut self, defer: bool) -> Result<(), FsError> {
+        if self.miss.pending.is_empty() {
+            return Ok(());
+        }
+        self.miss_flush()?;
+        match (self.miss.unsaved, defer) {
+            (false, _) => Ok(()),
+            (true, true) => Err(FsError::NeedCommit),
+            (true, false) => self.sync_inner(false),
         }
     }
 
@@ -8369,8 +8513,17 @@ impl<L: LockBackend> Fs<L> {
         self.locks.contains_held(key)
     }
 
-    /// Finish revoking metadata token `key` down to `mode`.
+    /// Finish revoking metadata token `key` down to `mode`. Fails with
+    /// `Inval` (sync first) as [`Fs::tok_changed`] does, and for the barrier
+    /// while a miss is on no list (recorded since the revoke's last commit).
     pub fn tok_end_revoke(&mut self, key: TokenKey, mode: Mode) -> Result<(), FsError> {
+        if key == barrier_key() && mode == Mode::Nl {
+            if self.miss_unlisted() {
+                return Err(FsError::Inval);
+            }
+            // Listed, as the repairs after the next holder's changes count.
+            self.miss.pending.clear();
+        }
         self.tok_changed(key, mode)?;
         self.locks.remove_revoking(&key);
         Ok(())
@@ -8849,6 +9002,7 @@ impl<L: LockBackend> Fs<L> {
             self.why = "checkpoint with uncommitted metadata";
             return Err(FsError::Inval);
         }
+        self.list_misses(false)?;
         let geo = self.geo.as_ref().ok_or(FsError::Stale)?;
         let j = self.jnl.as_mut().ok_or(FsError::Stale)?;
         let ios = j.checkpoint(geo)?;

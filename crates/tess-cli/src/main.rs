@@ -724,6 +724,15 @@ fn repair_nsd(api: &Client, c: &ClusterConfig, name: &str) -> Res {
                     .map_err(|e| format!("{}: {e} (is it mounted here?)", f.name))?;
                 Ok(())
             };
+            let view = c.view_epoch();
+            let id = tesserad::config::parse_hex16(&f.id)?;
+            if !tesserad::config::repair_clear(&Module::open()?.status()?, &id, view) {
+                return Err(format!(
+                    "{0}: run this on {1}, its file system manager, with no recovery of a failed node under way (tess status)",
+                    f.name, f.token_server
+                )
+                .into());
+            }
             // Misses recorded from now on belong to this repair.
             repair_gen(tess_proto::ctl::DISK_REPAIR_BEGIN)?;
             let id = job_submit(api, &f.name, tess_proto::ctl::job_kind::REPAIR, arg)?;
@@ -781,11 +790,16 @@ fn spec_nsd(spec: &str) -> &str {
     &spec[..end]
 }
 
-/// Wait until the local module installed configuration `epoch` (or a
-/// newer one), plus a margin for the other nodes. A node that lags behind
-/// waits for the view before skipping a disk (`view_behind`), and NSD
-/// servers refuse its requests until it catches up.
+/// [`wait_local_epoch`], plus a margin for the other nodes.
 fn wait_epoch(api: &Client, c: &ClusterConfig) -> Res {
+    wait_local_epoch(api, c)?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    Ok(())
+}
+
+/// Wait until the local module installed configuration `epoch` (or a
+/// newer one).
+fn wait_local_epoch(api: &Client, c: &ClusterConfig) -> Res {
     let doc_epoch = c.cluster.epoch;
     let view_epoch = c.view_epoch();
     let t = std::time::Instant::now();
@@ -793,7 +807,6 @@ fn wait_epoch(api: &Client, c: &ClusterConfig) -> Res {
         let s = api.status()?;
         let m = Module::open()?.status()?;
         if s.epoch >= doc_epoch && m.epoch >= view_epoch {
-            std::thread::sleep(std::time::Duration::from_secs(3));
             return Ok(());
         }
         if t.elapsed() > std::time::Duration::from_secs(60) {
@@ -1293,9 +1306,8 @@ fn run(cli: Cli) -> Res {
                     Ok(())
                 })?;
                 println!("NSD {name} is recovering, epoch {}", c.cluster.epoch);
-                // Every module must have the new state before the copy starts,
-                // or a writer could skip the disk behind the copy.
-                wait_epoch(&api, &c)?;
+                // The repair begins in the view with the new state (§12.7).
+                wait_local_epoch(&api, &c)?;
                 repair_nsd(&api, &c, &name)?;
             }
         }

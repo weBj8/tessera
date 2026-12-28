@@ -77,6 +77,11 @@ pub const EXT_GIVEN_SEQS: u16 = 8;
 /// [`RecoveryExt`]. Not critical: an older manager goes by the view alone.
 pub const EXT_RECOVERY: u16 = 9;
 
+/// The last call id that a mount that withdrew can have used for a POSIX lock
+/// request (§11.9): `u64`, little-endian. On the `TokReportReply` of its node
+/// and on `TokFreezeWithdraw`. Not critical: an older peer goes without.
+pub const EXT_LAST_XID: u16 = 10;
+
 /// Extension types this build understands.
 pub const KNOWN_EXTS: &[u16] = &[
     EXT_FS_ID,
@@ -88,6 +93,7 @@ pub const KNOWN_EXTS: &[u16] = &[
     EXT_DIRTY_RESERVED,
     EXT_GIVEN_SEQS,
     EXT_RECOVERY,
+    EXT_LAST_XID,
 ];
 
 /// The `fs_id` carried by [`EXT_FS_ID`], if present and well-formed.
@@ -128,6 +134,12 @@ pub fn ext_given_seqs(exts: &[Ext<'_>]) -> Option<Vec<u64>> {
         out.push(u64::from_le_bytes(*c));
     }
     Some(out)
+}
+
+/// The call id carried by [`EXT_LAST_XID`], if present and well-formed.
+pub fn ext_last_xid(exts: &[Ext<'_>]) -> Option<u64> {
+    let e = exts.iter().find(|e| e.ty == EXT_LAST_XID)?;
+    Some(u64::from_le_bytes(e.value.try_into().ok()?))
 }
 
 /// The value of an [`EXT_GIVEN_SEQS`] extension of `seqs`.

@@ -342,27 +342,27 @@ static bool nsd_transient(int err)
 static int nsd_settle(u32 server, const u8 nsd_id[16], u64 xid, u64 expels,
 		      unsigned long until)
 {
-	bool member;
-	int err;
+	bool member, asked = false;
+	int err = 0;
 
 	for (;;) {
 		/* Not tess_view_is_member: that has connected members only. */
 		mutex_lock(&tm.lock);
 		member = tess_node_is_member(tm.node, server);
 		mutex_unlock(&tm.lock);
-		if ((u64)atomic64_read(&tm.expels) != expels || !member)
+		switch (tess_settle_step((u64)atomic64_read(&tm.expels) != expels,
+					 !member, asked, err,
+					 time_after(jiffies, until))) {
+		case TESS_SETTLE_DONE:
 			return 0;
+		case TESS_SETTLE_LATER:
+			return -EAGAIN;
+		}
+		if (asked)
+			msleep(100);
 		err = tess_nsd_call_once(server, nsd_id, TESS_SERVE_SETTLE, xid,
 					 NULL, 0, NULL);
-		/* Not serving it any more, fencing this node, or a build that
-		 * does not know the request: nothing more to wait for.
-		 * Local send/allocation failures were never sent: keep trying. */
-		if ((!nsd_transient(err) && err != -ENOMEM &&
-		     err != -ENOBUFS) || err == -ENODEV)
-			return 0;
-		if (time_after(jiffies, until))
-			return -EAGAIN;
-		msleep(100);
+		asked = true;
 	}
 }
 
@@ -597,6 +597,16 @@ static int nsd_discard(struct tess_sb *s, struct tess_member *m, u64 off,
 }
 
 /*
+ * The local device of `m`, held (fput) for one I/O: a disk removed while
+ * mounted is closed once nobody has it (tess_disks_close_removed). NULL: it is
+ * closed. Not to be kept while waiting for a lease.
+ */
+static struct file *member_file(struct tess_member *m)
+{
+	return get_file_active(&m->bdev_file);
+}
+
+/*
  * Discard `len` bytes at `off` on disk `disk` (1-based) of mount `s` (§18.2).
  * Only `Up` opened members are discarded; down or removed disks are skipped.
  */
@@ -615,14 +625,19 @@ int tess_disk_discard(struct tess_sb *s, u32 disk, u64 off, u64 len)
 		if (member_state(s, m) != TESS_DISK_UP ||
 		    !READ_ONCE(m->opened))
 			continue;
-		if (m->bdev_file) {
+		if (READ_ONCE(m->bdev_file)) {
 			for (;;) {
 				if (io_stopped(s, true))
 					return -EIO;
 				if (tess_local_io_enter()) {
-					err = tess_bdev_discard(
-						file_bdev(m->bdev_file), off,
-						len);
+					struct file *f = member_file(m);
+
+					err = 0;
+					if (f) {
+						err = tess_bdev_discard(
+							file_bdev(f), off, len);
+						fput(f);
+					}
 					tess_local_io_exit();
 					break;
 				}
@@ -673,13 +688,19 @@ static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
 {
 	int err;
 
-	if (m->bdev_file) {
+	if (READ_ONCE(m->bdev_file)) {
 		for (;;) {
 			if (io_stopped(s, write))
 				return -EIO;
 			if (tess_local_io_enter()) {
-				err = tess_bdev_rw(file_bdev(m->bdev_file),
-						   off, buf, len, write);
+				struct file *f = member_file(m);
+
+				err = -ENODEV;	/* removed just now */
+				if (f) {
+					err = tess_bdev_rw(file_bdev(f), off,
+							   buf, len, write);
+					fput(f);
+				}
 				tess_local_io_exit();
 				break;
 			}
@@ -687,6 +708,8 @@ static int member_rw_s(struct tess_sb *s, struct tess_member *m, u64 off,
 			if (err)
 				return err;
 		}
+	} else if (READ_ONCE(m->state0) == TESS_DISK_REMOVED) {
+		return -ENODEV;
 	} else {
 		err = nsd_rw(s, m, off, buf, len, write);
 	}
@@ -957,6 +980,45 @@ static u32 disk_state(struct tess_sb *s, u32 disk)
 	return best;
 }
 
+/*
+ * Whether a peer is in a newer view than this node, whose disk states may
+ * then be out of date. tm.seen_epoch is raised as a frame arrives, before
+ * it is handled.
+ */
+static bool node_behind(void)
+{
+	u64 seen = (u64)atomic64_read(&tm.seen_epoch);
+	struct tess_net_view *v;
+	bool behind;
+
+	rcu_read_lock();
+	v = rcu_dereference(tm.view);
+	behind = !v || v->epoch < seen;
+	rcu_read_unlock();
+	if (behind) {
+		mutex_lock(&tm.lock);
+		behind = tess_node_view_behind(tm.node) ||
+			 tess_node_epoch(tm.node) < seen;
+		mutex_unlock(&tm.lock);
+	}
+	/* The view before the disk states looked up after this. */
+	smp_rmb();
+	return behind;
+}
+
+/* disk_state for a write (§12.3): one that is down counts only if the
+ * node is not behind, looked at before the state. */
+static u32 copy_state(struct tess_sb *s, u32 disk, bool *behind)
+{
+	u32 st = disk_state(s, disk);
+
+	*behind = false;
+	if (likely(st != TESS_DISK_DOWN))
+		return st;
+	*behind = node_behind();
+	return disk_state(s, disk);
+}
+
 /* Whether logical disk `disk` has a member on a device of this node. */
 static bool disk_is_local(struct tess_sb *s, u32 disk)
 {
@@ -1024,7 +1086,19 @@ static void report_disk_failing(struct tess_sb *s, u32 disk)
 		tess_report_failing(d->m[i].nsd_id);
 }
 
-/* The write of one copy of a block: see copies_io. */
+/* How the copies a write to several copies misses are recorded (§12.4). */
+struct copy_miss {
+	/* The copy at `disk`/`off`; mount locked. NULL: not at all. */
+	void (*record)(struct tess_sb *s, const struct copy_miss *m, u32 disk,
+		       u64 off);
+	u64 ino, logical;	/* file data: its first block */
+	u64 len;
+	const struct tess_commit *commit;	/* lists some itself */
+	bool locked;	/* the caller holds the mount lock */
+	bool rewrite;	/* one copy of a block that has others: may miss */
+};
+
+/* The write of one copy of a block: see copies_write. */
 struct copy_write {
 	struct work_struct work;
 	struct tess_sb *s;
@@ -1033,82 +1107,64 @@ struct copy_write {
 	int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg);
 	void *arg;
 	/* Out: 0 done on an up disk, 1 done or missed on a disk not up,
-	 * else the error of an up disk that would not take it. */
+	 * else the error of a disk that would not take it. */
 	int res;
 	bool missed;
 	struct completion done;
 };
 
+/* Write a copy, or miss it if its disk is down. tess_copy_next decides, but
+ * for the first try of a copy whose disk is not down. */
 static void copy_write_one(struct copy_write *w)
 {
 	struct tess_sb *s = w->s;
 	const struct tess_copy *c = w->c;
-	int i = w->i, err;
-	u32 st = disk_state(s, c->disk);
+	struct tess_copy_tries t = {};
+	bool tried = false, behind;
+	int err = 0, last = -EIO;
 
 	w->missed = false;
-	w->res = 1;
-	if (st == TESS_DISK_DOWN) {
-		w->missed = true;
-		return;
-	}
-	err = w->fn(s, c->disk, c->off, w->arg);
-	if (err && st == TESS_DISK_RECOVERING) {
-		unsigned long until = jiffies + msecs_to_jiffies(tess_tp.disk_retry_ms);
+	for (;;) {
+		u32 st = copy_state(s, c->disk, &behind);
+		u32 step = TESS_COPY_WRITE, pause = 0;
 
-		/*
-		 * A copy being repaired takes every write like one that
-		 * is up: metadata has no stale bit, so one it misses
-		 * would stay behind once the disk is up (chaos: its
-		 * server had just come back). Retried a few seconds (a
-		 * long wait under the mount lock would hold up revokes
-		 * past their deadline); one that still fails is
-		 * reported failing: declared down again, its repair is
-		 * run again.
-		 */
-		while (err && time_before(jiffies, until) &&
-		       !READ_ONCE(s->expelled)) {
-			msleep(100);
-			st = disk_state(s, c->disk);
-			if (st != TESS_DISK_RECOVERING && st != TESS_DISK_UP)
-				break;
+		if (unlikely(tried || st == TESS_DISK_DOWN))
+			step = tess_copy_next(&t, st, behind, err != 0,
+					      io_stopped(s, true),
+					      tess_now_ms(),
+					      tess_tp.disk_retry_ms,
+					      TESS_MEMBER_RETRY_MS, &pause);
+		switch (step) {
+		case TESS_COPY_WRITE:
+			tried = true;
 			err = w->fn(s, c->disk, c->off, w->arg);
-		}
-		if (err) {
-			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) being repaired missed a write: %d\n",
-					    i, c->disk, c->off, err);
+			if (likely(!err)) {
+				w->res = st == TESS_DISK_UP ? 0 : 1;
+				return;
+			}
+			last = err;
+			break;
+		case TESS_COPY_PAUSE:
+			msleep(pause);
+			err = 0;
+			break;
+		case TESS_COPY_REPORT:
+			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) being repaired does not take a write: %d\n",
+					    w->i, c->disk, c->off, last);
 			report_disk_failing(s, c->disk);
+			break;
+		case TESS_COPY_MISSED:
+			if (tried)
+				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) missed a write, its disk is down\n",
+						    w->i, c->disk, c->off);
+			w->res = 1;
 			w->missed = true;
-		}
-		return;
-	}
-	if (st == TESS_DISK_RECOVERING)
-		return;
-	if (err) {
-		unsigned int waited = 0;
-
-		/* Until it takes the write or its disk goes down. */
-		while (err && waited < TESS_MEMBER_RETRY_MS &&
-		       !READ_ONCE(s->expelled)) {
-			msleep(100);
-			waited += 100;
-			st = disk_state(s, c->disk);
-			if (st != TESS_DISK_UP)
-				break;
-			err = w->fn(s, c->disk, c->off, w->arg);
-		}
-		if (err && st == TESS_DISK_UP) {
-			w->res = err;
 			return;
-		}
-		if (err) {
-			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) missed a write, its disk is down\n",
-					    i, c->disk, c->off);
-			w->missed = true;
+		default:
+			w->res = last;
 			return;
 		}
 	}
-	w->res = 0;
 }
 
 static void copy_write_fn(struct work_struct *work)
@@ -1120,24 +1176,103 @@ static void copy_write_fn(struct work_struct *work)
 }
 
 /*
- * The write of every copy in `c` (see copies_io), all at once: the first
- * here, the others on tm.copy_wq (one after the other, a write took the
- * sum of its copies' latencies; with two copies most of a small random
- * write's time).
+ * Take the mount lock to record misses (§12.4), the barrier held from then on
+ * until it is let go. A commit's I/O holds the barrier all along: its revoke
+ * waits for the commit.
  */
-static int copies_write(struct tess_sb *s, const struct tess_copy *c,
-			int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
-			void *arg, u32 *missed)
+static noinline int miss_lock(struct tess_sb *s, const struct tess_commit *c)
 {
+	tess_lock(s);
+	return c ? 0 : TESS_RUN(s, tess_fs_miss_begin(s->fs));
+}
+
+/*
+ * The end of a write that missed the copies `missed` of `c`: they are
+ * recorded, or those whose disk is not down any more returned, to be
+ * written after all. In one step under the mount lock and the barrier: the
+ * barrier's revoke of a repair commits the miss, or this node has heard of the
+ * repair's view, and the disk is not down here. `*failed`: recorded anyway, the
+ * write ends (`*err`: why, if it is known here only).
+ */
+static u32 copies_missed(struct tess_sb *s, const struct tess_copy *c,
+			 u32 missed, bool *failed, int *err,
+			 const struct copy_miss *m)
+{
+	bool record = false, behind;
+	u32 back = 0;
+	int i;
+
+	/* What a commit lists itself is in its group, which that revoke waits
+	 * for: nothing to record. */
+	for (i = 0; i < 3; i++)
+		if ((missed & BIT(i)) && m->record &&
+		    !(m->commit && tess_commit_lists(m->commit, c[i].disk)))
+			record = true;
+	if (record && !m->locked) {
+		int e = miss_lock(s, m->commit);
+
+		if (e && !*failed) {
+			*failed = true;
+			*err = e;
+		}
+	}
+	for (i = 0; i < 3 && !*failed; i++) {
+		u32 st;
+
+		if (!(missed & BIT(i)))
+			continue;
+		st = copy_state(s, c[i].disk, &behind);
+		if (!tess_miss_stands(st, behind))
+			back |= BIT(i);
+	}
+	for (i = 0; i < 3 && record && !back; i++)
+		if ((missed & BIT(i)) &&
+		    !(m->commit && tess_commit_lists(m->commit, c[i].disk)))
+			m->record(s, m, c[i].disk, c[i].off);
+	if (record && !m->locked)
+		tess_unlock(s);
+	return back;
+}
+
+/*
+ * A write to every copy of a block (§12.3): `disk`/`off` and `alt`. `fn`
+ * writes one copy, on a disk that is up or recovering (its other copies
+ * being repaired); the write ends well once an up disk has it and every other
+ * copy has it too or its disk is down now, the miss recorded (`m`).
+ *
+ * The copies are written at once: the first here, the others on tm.copy_wq
+ * (one after the other, a write took the sum of its copies' latencies; with
+ * two copies most of a small random write's time).
+ *
+ * The mount lock may be held (m->locked): neither the report of a failing
+ * disk nor the view that has it down needs it, and a revoke waiting for it
+ * tells its requester that it is busy (§9.3).
+ */
+static int copies_write(struct tess_sb *s, u32 disk, u64 off,
+			const struct tess_copy *alt,
+			int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
+			void *arg, const struct copy_miss *m)
+{
+	struct tess_copy c[1 + 2] = { { .disk = disk, .off = off } };
+	bool alone = !alt || (!alt[0].disk && !alt[1].disk);
 	struct copy_write w[3];
 	int i, first = -1, err = -EIO;
 	bool done = false, failed = false;
+	u32 missed = 0, todo = 0;
 
+	/* A block in one place: written there, or the write fails. */
+	if (alone && !m->rewrite)
+		return fn(s, disk, off, arg);
+	if (!alone) {
+		c[1] = alt[0];
+		c[2] = alt[1];
+	}
 	for (i = 0; i < 3; i++) {
 		w[i] = (struct copy_write){ .s = s, .c = &c[i], .i = i,
 					    .fn = fn, .arg = arg };
 		if (!c[i].disk)
 			continue;
+		todo |= BIT(i);
 		if (first < 0) {
 			first = i;
 			continue;
@@ -1149,139 +1284,120 @@ static int copies_write(struct tess_sb *s, const struct tess_copy *c,
 	if (first >= 0)
 		copy_write_one(&w[first]);
 	for (i = 0; i < 3; i++) {
-		if (!c[i].disk)
+		if (!(todo & BIT(i)) || i == first)
 			continue;
-		if (i != first) {
-			wait_for_completion(&w[i].done);
-			destroy_work_on_stack(&w[i].work);
+		wait_for_completion(&w[i].done);
+		destroy_work_on_stack(&w[i].work);
+	}
+	for (;;) {
+		for (i = 0; i < 3; i++) {
+			if (!(todo & BIT(i)))
+				continue;
+			if (w[i].missed)
+				missed |= BIT(i);
+			if (w[i].res == 0)
+				done = true;
+			else if (w[i].res < 0 && !failed) {
+				failed = true;
+				err = w[i].res;
+			}
 		}
-		if (w[i].missed && missed)
-			*missed |= BIT(i);
-		if (w[i].res == 0)
-			done = true;
-		else if (w[i].res < 0 && !failed) {
-			failed = true;
-			err = w[i].res;
-		}
+		if (likely(!missed))
+			break;
+		todo = copies_missed(s, c, missed, &failed, &err, m);
+		if (!todo)
+			break;
+		missed &= ~todo;
+		for (i = 0; i < 3; i++)
+			if (todo & BIT(i))
+				copy_write_one(&w[i]);
 	}
 	if (failed)
 		return err;
-	return done ? 0 : -EIO;
+	return done || alone ? 0 : -EIO;
+}
+
+struct rw_arg {
+	void *buf;
+	size_t len;
+	bool write;
+	enum tess_wcls cls;	/* of a write; TESS_W_FILE (0) by default */
+};
+
+static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
+{
+	struct rw_arg *a = arg;
+
+	return tess_disk_rw_cls(s, disk, off, a->buf, a->len, a->write,
+				a->cls);
 }
 
 /*
- * I/O on every copy of a block (§12): `disk`/`off` and `alt`. A read
- * goes to the first copy on a disk that is up and answers. A write goes
- * to every copy on a disk that is not down (a recovering disk takes it,
- * its other copies being repaired); it succeeds once a copy on an up disk
- * has it. A copy on an up disk that fails a write is retried until it
- * takes it or its disk is declared down (its errors were reported:
- * tesserad stops it), then it is missed; after TESS_MEMBER_RETRY_MS the
- * write fails. The copies of a write are written at once (copies_write).
- * `fn` does one copy. `*missed` (if given) gets bit i for
- * each copy a write missed (skipped, failed on a recovering disk, or its
- * disk went down) or a read failed on: the caller has it marked stale or
+ * A read of a block (§12): from the first copy, `disk`/`off` or one of `alt`,
+ * on a disk that is up and answers. Local copies first (unless
+ * readReplicaPolicy is `first`), then remote copies on online members spread
+ * by (ino, logical_block) hash (§12.5, C11), then any remaining up copy
+ * (e.g., a single-copy-meta disk whose server is temporarily offline while a
+ * replicated journal copy lives on a survivor, §8). `*bad` (if given) gets
+ * bit i for each copy the read failed on: the caller has it marked stale or
  * rewritten (§12.7).
  */
-static int copies_io_hint(struct tess_sb *s, u32 disk, u64 off,
-			  const struct tess_copy *alt, bool write,
-			  int (*fn)(struct tess_sb *s, u32 disk, u64 off,
-				    void *arg),
-			  void *arg, u32 *missed, u64 hint_ino, u64 hint_blk)
+static int copies_read_hint(struct tess_sb *s, u32 disk, u64 off,
+			    const struct tess_copy *alt, struct rw_arg *a,
+			    u32 *bad, u64 hint_ino, u64 hint_blk)
 {
 	struct tess_copy c[1 + 2] = { { .disk = disk, .off = off } };
-	int i, err, first_err = -EIO;
+	bool first = READ_ONCE(s->read_first);
+	int i, err, pass, first_err = -EIO;
 
-	if (missed)
-		*missed = 0;
+	if (bad)
+		*bad = 0;
 	if (!alt || (!alt[0].disk && !alt[1].disk))
-		return fn(s, disk, off, arg);
+		return rw_one(s, disk, off, a);
 	c[1] = alt[0];
 	c[2] = alt[1];
-	/*
-	 * A write that would skip a copy whose disk is down here: if a peer
-	 * is in a newer view already, that disk may be back (recovering,
-	 * its copies being repaired); skipping it now would leave a copy
-	 * the repair already rewrote out of date, unrecorded (metadata has
-	 * no stale bits). Wait for the new view first.
-	 */
-	if (write) {
-		bool skips = false;
-		unsigned int waited = 0;
+	for (pass = 0; pass < 3; pass++) {
+		int cand[3], nc = 0, start = 0, k;
 
-		for (i = 0; i < 3; i++)
-			if (c[i].disk && disk_state(s, c[i].disk) == TESS_DISK_DOWN)
-				skips = true;
-		while (skips && waited < TESS_MEMBER_RETRY_MS &&
-		       !READ_ONCE(s->expelled)) {
-			bool behind;
+		for (i = 0; i < 3; i++) {
+			bool local, online;
+			int tier;
 
-			mutex_lock(&tm.lock);
-			behind = tess_node_view_behind(tm.node);
-			mutex_unlock(&tm.lock);
-			if (!behind)
-				break;
-			msleep(20);
-			waited += 20;
+			if (!c[i].disk ||
+			    disk_state(s, c[i].disk) != TESS_DISK_UP)
+				continue;
+			local = disk_is_local(s, c[i].disk);
+			online = local || disk_server_online(s, c[i].disk);
+			if (first)
+				tier = online ? 0 : 2;
+			else
+				tier = local ? 0 : (online ? 1 : 2);
+			if (tier == pass)
+				cand[nc++] = i;
+		}
+		if (!first && pass == 1 && nc > 1)
+			start = tess_read_replica_start(hint_ino, hint_blk,
+							(u32)nc);
+		for (k = 0; k < nc; k++) {
+			i = cand[(start + k) % nc];
+			err = rw_one(s, c[i].disk, c[i].off, a);
+			if (!err)
+				return 0;
+			pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) unreadable: %d, trying another\n",
+					    i, c[i].disk, c[i].off, err);
+			if (bad && err == -EIO)
+				*bad |= BIT(i);
+			first_err = err;
 		}
 	}
-	/*
-	 * Reads: local copies first (unless readReplicaPolicy is `first`), then
-	 * remote copies on online members spread by (ino, logical_block) hash
-	 * (§12.5, C11), then any remaining up copy (e.g., a single-copy-meta
-	 * disk whose server is temporarily offline while a replicated journal
-	 * copy lives on a survivor, §8).
-	 */
-	if (!write) {
-		bool first = READ_ONCE(s->read_first);
-		int pass;
-
-		for (pass = 0; pass < 3; pass++) {
-			int cand[3], nc = 0, start = 0, k;
-
-			for (i = 0; i < 3; i++) {
-				bool local, online;
-				int tier;
-
-				if (!c[i].disk ||
-				    disk_state(s, c[i].disk) != TESS_DISK_UP)
-					continue;
-				local = disk_is_local(s, c[i].disk);
-				online = local || disk_server_online(s, c[i].disk);
-				if (first)
-					tier = online ? 0 : 2;
-				else
-					tier = local ? 0 : (online ? 1 : 2);
-				if (tier == pass)
-					cand[nc++] = i;
-			}
-			if (!first && pass == 1 && nc > 1)
-				start = tess_read_replica_start(
-					hint_ino, hint_blk, (u32)nc);
-			for (k = 0; k < nc; k++) {
-				i = cand[(start + k) % nc];
-				err = fn(s, c[i].disk, c[i].off, arg);
-				if (!err)
-					return 0;
-				pr_warn_ratelimited("tessera: copy %d of a block (disk %u at %llu) unreadable: %d, trying another\n",
-						    i, c[i].disk, c[i].off, err);
-				if (missed && err == -EIO)
-					*missed |= BIT(i);
-				first_err = err;
-			}
-		}
-		return first_err;
-	}
-	return copies_write(s, c, fn, arg, missed);
+	return first_err;
 }
 
-static int copies_io(struct tess_sb *s, u32 disk, u64 off,
-		     const struct tess_copy *alt, bool write,
-		     int (*fn)(struct tess_sb *s, u32 disk, u64 off, void *arg),
-		     void *arg, u32 *missed)
+static int copies_read(struct tess_sb *s, u32 disk, u64 off,
+		       const struct tess_copy *alt, struct rw_arg *a, u32 *bad)
 {
-	return copies_io_hint(s, disk, off, alt, write, fn, arg, missed,
-			      (u64)disk, off >> 16);
+	return copies_read_hint(s, disk, off, alt, a, bad, (u64)disk,
+				off >> 16);
 }
 
 /* The copy `i` of `disk`/`off`/`alt` (0: the first). */
@@ -1322,36 +1438,30 @@ static void heal(struct tess_sb *s, const struct tess_io *io, void *buf,
 	}
 }
 
-/* Report the copies a queued zero or copy write missed (under s->lock). */
-static void report_missed(struct tess_sb *s, u32 disk, u64 off, u64 len,
-			  const struct tess_copy *alt, u32 missed)
+/* copy_miss.record of metadata: the owners of what the write held are
+ * listed. */
+static void miss_meta(struct tess_sb *s, const struct copy_miss *m, u32 disk,
+		      u64 off)
 {
-	int i;
-
-	for (i = 0; i < 3; i++) {
-		u32 d;
-		u64 o;
-
-		if (!(missed & BIT(i)))
-			continue;
-		copy_at(disk, off, alt, i, &d, &o);
-		tess_fs_missed_copy(s->fs, d, o, len);
-	}
+	tess_fs_missed_meta(s->fs, disk, off, m->len);
 }
 
-struct rw_arg {
-	void *buf;
-	size_t len;
-	bool write;
-	enum tess_wcls cls;	/* of a write; TESS_W_FILE (0) by default */
-};
-
-static int rw_one(struct tess_sb *s, u32 disk, u64 off, void *arg)
+/* Of the zero or copy write tess_fs_pop_io gave last. */
+static void miss_popped(struct tess_sb *s, const struct copy_miss *m, u32 disk,
+			u64 off)
 {
-	struct rw_arg *a = arg;
+	tess_fs_missed_copy(s->fs, disk, off, m->len);
+}
 
-	return tess_disk_rw_cls(s, disk, off, a->buf, a->len, a->write,
-				a->cls);
+/* Of file data: the copies are stale from the next commit (§12.7). */
+static void miss_data(struct tess_sb *s, const struct copy_miss *m, u32 disk,
+		      u64 off)
+{
+	u64 bs = s->block_size, b, nb = max_t(u64, 1, m->len / bs);
+
+	for (b = 0; b < nb; b++)
+		tess_fs_missed_data(s->fs, m->ino, m->logical + b, disk,
+				    off + b * bs);
 }
 
 /*
@@ -1454,59 +1564,66 @@ static void compare_copies(struct tess_sb *s, const struct tess_io *io,
 }
 
 /*
- * Read or write file data at every copy of `l` (copies_io): one block, or
- * a run of `len / block size` blocks that follow each other in the file
- * and on every copy's disk (writeback merges them into one I/O).
+ * Read or write file data at every copy of `l` (copies_read, copies_write):
+ * one block, or a run of `len / block size` blocks that follow each other in
+ * the file and on every copy's disk (writeback merges them into one I/O).
+ * `commit`: metadata, a write of its group. A block with several copies
+ * always has one or the other to record a miss with. Mount not locked.
  */
 static int loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
-		  size_t len, bool write, enum tess_wcls cls)
+		  size_t len, bool write, enum tess_wcls cls,
+		  const struct tess_commit *commit)
 {
 	struct rw_arg a = { .buf = buf, .len = len, .write = write,
 			    .cls = cls };
-	u64 bs = s->block_size, b, nb = max_t(u64, 1, len / bs);
-	u32 missed = 0;
+	struct copy_miss m = { .ino = l->ino, .logical = l->logical,
+			       .len = len, .commit = commit };
+	u32 bad = 0;
 	int err, i;
 
-	err = copies_io_hint(s, l->disk, l->off, l->alt, write, rw_one, &a,
-			     &missed, l->ino ? l->ino : (u64)l->disk,
-			     l->ino ? l->logical : (l->off >> 16));
+	if (l->ino)
+		m.record = miss_data;
+	else if (commit)
+		m.record = miss_meta;
+	if (write)
+		return copies_write(s, l->disk, l->off, l->alt, rw_one, &a, &m);
+	err = copies_read_hint(s, l->disk, l->off, l->alt, &a, &bad,
+			       l->ino ? l->ino : (u64)l->disk,
+			       l->ino ? l->logical : (l->off >> 16));
+	if (!bad || !l->ino || err)
+		return err;
 	/* A copy a read failed on is stale too: `tess fs restripe
 	 * --replicate` rewrites it. */
-	if (!missed || !l->ino || (!write && err))
-		return err;
-	/* Copies this write missed are stale from the next commit (§12.7). */
-	tess_lock(s);
-	for (i = 0; i < 3; i++) {
+	err = miss_lock(s, NULL);
+	for (i = 0; i < 3 && !err; i++) {
 		u32 d;
 		u64 o;
 
-		if (!(missed & BIT(i)))
+		if (!(bad & BIT(i)))
 			continue;
 		copy_at(l->disk, l->off, l->alt, i, &d, &o);
-		for (b = 0; b < nb; b++)
-			tess_fs_missed_data(s->fs, l->ino, l->logical + b, d,
-					    o + b * bs);
+		miss_data(s, &m, d, o);
 	}
 	tess_unlock(s);
-	return err;
+	return 0;
 }
 
 int tess_loc_rw(struct tess_sb *s, const struct tess_loc *l, void *buf,
 		size_t len, bool write)
 {
-	return loc_rw(s, l, buf, len, write, TESS_W_FILE);
+	return loc_rw(s, l, buf, len, write, TESS_W_FILE, NULL);
 }
 
 int tess_loc_write_piece(struct tess_sb *s, const struct tess_loc *l,
 			 void *buf, size_t len)
 {
-	return loc_rw(s, l, buf, len, true, TESS_W_PIECE);
+	return loc_rw(s, l, buf, len, true, TESS_W_PIECE, NULL);
 }
 
 int tess_loc_write_unwritten(struct tess_sb *s, const struct tess_loc *l,
 			     void *buf, size_t len)
 {
-	return loc_rw(s, l, buf, len, true, TESS_W_UNWRITTEN);
+	return loc_rw(s, l, buf, len, true, TESS_W_UNWRITTEN, NULL);
 }
 
 /* ---- several data I/Os in flight (§11.4) -------------------------------- */
@@ -1524,6 +1641,7 @@ struct tess_rwpiece {
 	u64 off;
 	u8 *p;
 	size_t len;
+	struct file *file;	/* local device, held; NULL: remote */
 	bool remote;
 	int err;
 	struct tess_call call;
@@ -1561,7 +1679,7 @@ static void rw_call_end(struct tess_call *c)
 /* Submit the bios of local piece `pc`; they end in rw_bio_end. */
 static void rw_submit_local(struct tess_rwpiece *pc)
 {
-	struct block_device *bdev = file_bdev(pc->m->bdev_file);
+	struct block_device *bdev = file_bdev(pc->file);
 	u8 *p = pc->p;
 	u64 off = pc->off;
 	size_t len = pc->len;
@@ -1622,9 +1740,10 @@ static struct tess_member *rw_member(struct tess_sb *s, u32 disk,
 }
 
 /*
- * The copies an I/O of `rw` goes to, as copies_io picks them: a read
+ * The copies an I/O of `rw` goes to, as copies_read picks them: a read
  * one copy (on a disk of this node first, unless the file system reads
- * the first copy), a write every copy, all of them up. Returns how many
+ * the first copy), a write every copy, all of them up: it then misses
+ * none. Returns how many
  * (0: the slow path).
  */
 static int rw_targets(struct tess_sb *s, const struct tess_rw *rw,
@@ -1702,18 +1821,20 @@ void tess_rw_submit(struct tess_sb *s, struct tess_rw *v, int n,
 
 		v[i].err = nt ? 0 : -EAGAIN;
 		for (j = 0; j < nt; j++) {
+			/* Held until tess_rw_complete: one piece has it. */
+			struct file *f = member_file(m[j]);
 			size_t at = 0;
 
 			do {
 				size_t len = v[i].len - at;
 
-				if (!m[j]->bdev_file)
+				if (!f)
 					len = min_t(size_t, len, TESS_NSD_MAX);
 				pc[np++] = (struct tess_rwpiece){
 					.a = a, .rw = &v[i], .m = m[j],
 					.d = d[j], .off = off[j] + at,
 					.p = (u8 *)v[i].buf + at, .len = len,
-					.remote = !m[j]->bdev_file };
+					.file = f, .remote = !f };
 				at += len;
 			} while (at < v[i].len);
 		}
@@ -1756,6 +1877,8 @@ int tess_rw_complete(struct tess_rw_async *a)
 		for (k = 0; k < a->np; k++) {
 			struct tess_rw *rw = pc[k].rw;
 
+			if (pc[k].file)
+				fput(pc[k].file);
 			if (READ_ONCE(pc[k].err)) {
 				if (rw->write && pc[k].remote &&
 				    pc[k].call.unsure &&
@@ -1791,7 +1914,7 @@ int tess_rw_complete(struct tess_rw_async *a)
 		if (a->fast && v[i].err != -EAGAIN)
 			goto next;
 		v[i].err = loc_rw(s, &v[i].l, v[i].buf, v[i].len, v[i].write,
-				  v[i].cls);
+				  v[i].cls, v[i].commit);
 next:
 		if (v[i].err && !err)
 			err = v[i].err;
@@ -1876,7 +1999,7 @@ static int disk_zero(struct tess_sb *s, u32 disk, u64 off, u64 len)
  * down again (chaos: a truncate during a repair).
  */
 static int zero_unaligned(struct tess_sb *s, const struct tess_io *io,
-			  u32 *missed)
+			  const struct copy_miss *m)
 {
 	u64 start = round_down(io->off, SECTOR_SIZE);
 	u64 end = round_up(io->off + io->len, SECTOR_SIZE);
@@ -1893,11 +2016,11 @@ static int zero_unaligned(struct tess_sb *s, const struct tess_io *io,
 		if (alt[i].disk)
 			alt[i].off -= shift;
 	}
-	e = copies_io(s, io->disk, start, alt, false, rw_one, &a, NULL);
+	e = copies_read(s, io->disk, start, alt, &a, NULL);
 	if (!e) {
 		memset(a.buf + shift, 0, io->len);
 		a.write = true;
-		e = copies_io(s, io->disk, start, alt, true, rw_one, &a, missed);
+		e = copies_write(s, io->disk, start, alt, rw_one, &a, m);
 	}
 	kvfree(a.buf);
 	return e;
@@ -2118,13 +2241,19 @@ static int disk_flush(struct tess_sb *s, u32 disk)
 		if (!READ_ONCE(m->opened))
 			continue;
 		up |= st == TESS_DISK_UP;
-		if (m->bdev_file) {
+		if (READ_ONCE(m->bdev_file)) {
 			for (;;) {
 				if (READ_ONCE(s->expelled))
 					return -EIO;
 				if (tess_local_io_enter()) {
-					err = blkdev_issue_flush(
-						file_bdev(m->bdev_file));
+					struct file *f = member_file(m);
+
+					err = -ENODEV;
+					if (f) {
+						err = blkdev_issue_flush(
+							file_bdev(f));
+						fput(f);
+					}
 					tess_local_io_exit();
 					break;
 				}
@@ -2152,12 +2281,12 @@ static int disk_flush(struct tess_sb *s, u32 disk)
 				msleep(100);
 				waited += 100;
 			}
-			if (err && (st == TESS_DISK_DOWN ||
-				    st == TESS_DISK_REMOVED)) {
-				/* Down now: like one skipped above. */
-				gone++;
-				continue;
-			}
+		}
+		if (err && (st == TESS_DISK_DOWN || st == TESS_DISK_REMOVED ||
+			    READ_ONCE(m->state0) == TESS_DISK_REMOVED)) {
+			/* Down now: like one skipped above. */
+			gone++;
+			continue;
 		}
 		if (!err && st == TESS_DISK_UP)
 			done = true;
@@ -2267,6 +2396,7 @@ int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
 						.len = ios[i].len,
 						.write = true,
 						.cls = TESS_W_META,
+						.commit = c,
 					};
 				}
 				e = tess_rw_many(s, rws, (int)n);
@@ -2282,15 +2412,11 @@ int tess_commit_run_flushed(struct tess_sb *s, struct tess_commit *c,
 		case TESS_IO_WRITE: {
 			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
 					    .write = true, .cls = TESS_W_META };
-			u32 missed;
+			struct copy_miss m = { .record = miss_meta,
+					       .len = io.len, .commit = c };
 
-			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
-				      &a, &missed);
-			if (!e && missed) {
-				tess_lock(s);
-				report_missed(s, io.disk, io.off, io.len, io.alt, missed);
-				tess_unlock(s);
-			}
+			e = copies_write(s, io.disk, io.off, io.alt, rw_one,
+					 &a, &m);
 			break;
 		}
 		case TESS_IO_FLUSH:
@@ -2332,6 +2458,8 @@ int tess_drain(struct tess_sb *s)
 	lockdep_assert_held_write(&s->meta_rwsem);
 	meta_trace(s);
 	while (tess_fs_pop_io(s->fs, &io)) {
+		struct copy_miss m = { .record = miss_popped, .len = io.len,
+				       .locked = true };
 		int e = 0;
 
 		if (err)
@@ -2348,8 +2476,7 @@ int tess_drain(struct tess_sb *s)
 			u32 bad = 0;
 
 			a.buf = buf;
-			e = copies_io(s, io.disk, io.off, io.alt, false, rw_one,
-				      &a, &bad);
+			e = copies_read(s, io.disk, io.off, io.alt, &a, &bad);
 			if (!e && bad)
 				heal(s, &io, buf, bad);
 			if (!e && READ_ONCE(check_copies))
@@ -2367,27 +2494,19 @@ int tess_drain(struct tess_sb *s)
 		case TESS_IO_WRITE: {
 			struct rw_arg a = { .buf = (void *)io.data, .len = io.len,
 					    .write = true, .cls = TESS_W_META };
-			u32 missed;
 
-			e = copies_io(s, io.disk, io.off, io.alt, true, rw_one,
-				      &a, &missed);
-			if (!e && missed)
-				report_missed(s, io.disk, io.off, io.len, io.alt, missed);
+			m.record = miss_meta;
+			e = copies_write(s, io.disk, io.off, io.alt, rw_one,
+					 &a, &m);
 			break;
 		}
-		case TESS_IO_ZERO: {
-			u32 missed;
-
-			if ((io.off | io.len) & (SECTOR_SIZE - 1)) {
-				e = zero_unaligned(s, &io, &missed);
-			} else {
-				e = copies_io(s, io.disk, io.off, io.alt, true,
-					      zero_one, &io.len, &missed);
-			}
-			if (!e && missed)
-				report_missed(s, io.disk, io.off, io.len, io.alt, missed);
+		case TESS_IO_ZERO:
+			if ((io.off | io.len) & (SECTOR_SIZE - 1))
+				e = zero_unaligned(s, &io, &m);
+			else
+				e = copies_write(s, io.disk, io.off, io.alt,
+						 zero_one, &io.len, &m);
 			break;
-		}
 		case TESS_IO_FLUSH:
 			e = tess_disk_flush(s, io.disk);
 			break;
@@ -2408,28 +2527,15 @@ int tess_drain(struct tess_sb *s)
 			{
 				struct rw_arg a = { .buf = buf, .len = io.len };
 
-				u32 missed = 0;
-
-				e = copies_io(s, io.src_disk, io.src_off,
-					      io.src_alt, false, rw_one, &a, NULL);
+				e = copies_read(s, io.src_disk, io.src_off,
+						io.src_alt, &a, NULL);
 				a.write = true;
-				if (!e) {
-					e = copies_io(s, io.disk, io.off, io.alt,
-						      true, rw_one, &a, &missed);
-					/*
-					 * A single copy (a repair's rewrite) whose
-					 * disk went down meanwhile: missed, not a
-					 * mount error (its repair runs again).
-					 */
-					if (e == -EIO && !io.alt[0].disk &&
-					    disk_state(s, io.disk) == TESS_DISK_DOWN) {
-						e = 0;
-						missed = 1;
-					}
-				}
-				if (!e && missed)
-					report_missed(s, io.disk, io.off, io.len,
-						      io.alt, missed);
+				/* One whose disk is down again (a repair's
+				 * rewrite): missed, not a mount error. */
+				m.rewrite = io.spare;
+				if (!e)
+					e = copies_write(s, io.disk, io.off,
+							 io.alt, rw_one, &a, &m);
 			}
 			kvfree(buf);
 			break;
@@ -2491,8 +2597,8 @@ static int drain_read_batch(struct tess_sb *s, struct tess_rd *r, int *stale)
 			continue;
 		}
 		a.buf = r[i].buf;
-		r[i].err = copies_io(s, r[i].io.disk, r[i].io.off, r[i].io.alt,
-				     false, rw_one, &a, &r[i].bad);
+		r[i].err = copies_read(s, r[i].io.disk, r[i].io.off,
+				       r[i].io.alt, &a, &r[i].bad);
 	}
 	memalloc_nofs_restore(nofs);
 	tess_lock(s);
@@ -2599,27 +2705,6 @@ static void op_report_io_error(struct tess_sb *s, unsigned int *nofsp)
 	*nofsp = tess_rd_lock(s);
 }
 
-static void op_report_missed(struct tess_sb *s, unsigned int *nofsp,
-			     u64 ino, u64 logical, u32 disk, u64 off,
-			     const struct tess_copy *alt, u32 missed)
-{
-	int i;
-
-	tess_rd_unlock(s, *nofsp);
-	tess_lock(s);
-	for (i = 0; i < 3; i++) {
-		u32 d;
-		u64 o;
-
-		if (!(missed & BIT(i)))
-			continue;
-		copy_at(disk, off, alt, i, &d, &o);
-		tess_fs_missed_data(s->fs, ino, logical, d, o);
-	}
-	tess_unlock(s);
-	*nofsp = tess_rd_lock(s);
-}
-
 static int drain_op_read_batch(struct tess_sb *s, struct tess_op *op,
 			       struct tess_op_rd *r, int cap,
 			       unsigned int *nofsp)
@@ -2644,8 +2729,8 @@ static int drain_op_read_batch(struct tess_sb *s, struct tess_op *op,
 			continue;
 		}
 		a.buf = r[i].buf;
-		r[i].err = copies_io(s, r[i].io.disk, r[i].io.off, r[i].io.alt,
-				     false, rw_one, &a, &r[i].bad);
+		r[i].err = copies_read(s, r[i].io.disk, r[i].io.off,
+				       r[i].io.alt, &a, &r[i].bad);
 	}
 	memalloc_nofs_restore(io_nofs);
 	*nofsp = tess_rd_lock(s);
@@ -2721,7 +2806,10 @@ int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
 			bool has_owner = tess_op_io_owner(op, &owner_ino,
 							  &owner_logical) != 0;
 			unsigned int io_nofs;
-			u32 missed = 0;
+			struct copy_miss m = {
+				.record = has_owner ? miss_data : miss_meta,
+				.ino = owner_ino, .logical = owner_logical,
+				.len = io.len };
 			int e = 0;
 
 			if (err)
@@ -2735,17 +2823,17 @@ int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
 						    .write = true,
 						    .cls = TESS_W_META };
 
-				e = copies_io(s, io.disk, io.off, io.alt, true,
-					      rw_one, &a, &missed);
+				e = copies_write(s, io.disk, io.off, io.alt,
+						 rw_one, &a, &m);
 				break;
 			}
 			case TESS_IO_ZERO:
 				if ((io.off | io.len) & (SECTOR_SIZE - 1))
-					e = zero_unaligned(s, &io, &missed);
+					e = zero_unaligned(s, &io, &m);
 				else
-					e = copies_io(s, io.disk, io.off,
-						      io.alt, true, zero_one,
-						      &io.len, &missed);
+					e = copies_write(s, io.disk, io.off,
+							 io.alt, zero_one,
+							 &io.len, &m);
 				break;
 			case TESS_IO_FLUSH:
 				e = tess_disk_flush(s, io.disk);
@@ -2767,23 +2855,15 @@ int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
 					struct rw_arg a = { .buf = buf,
 							    .len = io.len };
 
-					e = copies_io(s, io.src_disk,
-						      io.src_off, io.src_alt,
-						      false, rw_one, &a, NULL);
+					e = copies_read(s, io.src_disk,
+							io.src_off, io.src_alt,
+							&a, NULL);
 					a.write = true;
-					if (!e) {
-						e = copies_io(s, io.disk,
-							      io.off, io.alt,
-							      true, rw_one, &a,
-							      &missed);
-						if (e == -EIO &&
-						    !io.alt[0].disk &&
-						    disk_state(s, io.disk) ==
-							    TESS_DISK_DOWN) {
-							e = 0;
-							missed = 1;
-						}
-					}
+					m.rewrite = io.spare;
+					if (!e)
+						e = copies_write(s, io.disk,
+								 io.off, io.alt,
+								 rw_one, &a, &m);
 				}
 				kvfree(buf);
 				break;
@@ -2793,10 +2873,6 @@ int tess_drain_op(struct tess_sb *s, struct tess_op *op, unsigned int *nofsp)
 			}
 			memalloc_nofs_restore(io_nofs);
 			*nofsp = tess_rd_lock(s);
-			if (!e && missed && has_owner)
-				op_report_missed(s, nofsp, owner_ino,
-						 owner_logical, io.disk, io.off,
-						 io.alt, missed);
 			if (e) {
 				pr_err("tessera: I/O %u on disk %u at %llu failed: %d\n",
 				       io.kind, io.disk, io.off, e);
@@ -3180,7 +3256,6 @@ void tess_disks_shrink(struct tess_sb *s, u32 n)
 void tess_disks_close_removed(struct tess_sb *s)
 {
 	u32 i, j, nd;
-	bool drained = false;
 
 	if (!s->disks)
 		return;
@@ -3202,14 +3277,12 @@ void tess_disks_close_removed(struct tess_sb *s)
 			mutex_unlock(&s->open_lock);
 			if (!bf)
 				continue;
-			if (!drained) {
-				tess_writes_drain(s);
-				drained = true;
-			}
-			cancel_work_sync(&d->flush_work);
-			mutex_lock(&d->flush_lock);
-			mutex_unlock(&d->flush_lock);
+			/* Nobody takes it any more; wait for the I/O of those
+			 * who did (member_file). Not for the writes of the
+			 * mount: there may always be some on other disks. */
 			synchronize_rcu();
+			while (file_count(bf) > 1)
+				msleep(20);
 			bdev_fput(bf);
 			pr_info("tessera: disk %u member %u removed, closed local device\n",
 				d->index, j);

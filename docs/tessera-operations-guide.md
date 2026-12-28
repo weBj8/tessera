@@ -794,6 +794,10 @@ succeeds.
 Keep `/var/lib/tessera` and the daemon option file across upgrades; the
 installer does not overwrite them.
 
+A node whose module was reloaded joins under a new incarnation (`tess node
+list`): the others replay what its journal still had before they hand out
+its tokens. Restarting only `tesserad` changes nothing.
+
 Each `tesserad` reports its version and feature level when it starts. When
 every node runs the new build:
 

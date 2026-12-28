@@ -491,12 +491,6 @@ static void dir_forget(struct tess_sb *s, u64 dir, u32 node)
 	mutex_unlock(&ds->lock);
 }
 
-static bool dir_transient(int err)
-{
-	return err == -EAGAIN || err == -ETIMEDOUT || err == -ENOTCONN ||
-	       err == -ECONNRESET || err == -EBUSY || err == TESS_ERECOVERING;
-}
-
 struct tess_dirop *tess_dirop_new(struct inode *dir, u32 op,
 				  const struct qstr *name)
 {
@@ -713,7 +707,7 @@ int tess_dir_ship(struct tess_sb *s, u32 node, struct tess_dirop *op,
 			return 1;
 		}
 		dir_forget(s, op->dir, node);
-		if (err && !dir_transient(err))
+		if (err && !tess_err_passes(err))
 			return err;
 		if (err)
 			msleep(TESS_DIR_RETRY_MS);
@@ -747,7 +741,7 @@ int tess_dir_commit_node(struct tess_sb *s, u32 node)
 		err = tess_dir_call(node, s->fs_id, op, &r);
 		if (!err)
 			err = r.err;
-		if (!dir_transient(err) || waited >= TESS_DIR_COMMIT_MS)
+		if (!tess_err_passes(err) || waited >= TESS_DIR_COMMIT_MS)
 			break;
 		msleep(TESS_DIR_RETRY_MS);
 		waited += TESS_DIR_RETRY_MS;
@@ -829,7 +823,7 @@ int tess_dir_commit(struct tess_sb *s)
 			break;
 		e = tess_dir_commit_node(s, node);
 		lost = false;
-		if (e && dir_transient(e))
+		if (e && tess_err_passes(e))
 			e = dir_verify(s, p, &lost);
 		if (!e || lost) {
 			/* Durable, or lost and said so once. */
@@ -1582,8 +1576,8 @@ static void tess_dirop_work(struct work_struct *work)
 	struct tess_dir_reply r = {};
 	struct tess_sb *s = tess_mount_get(w->fs_id);
 
-	if (s && READ_ONCE(s->mounted) && !READ_ONCE(s->expelled) &&
-	    !READ_ONCE(s->withdrawn) && file_op(w->op.op)) {
+	if (s && !tess_mount_refuses(s, TESS_WANT_BACKGROUND) &&
+	    file_op(w->op.op)) {
 		dirop_file(s, w);
 		tess_mount_put(s);
 		kfree(w);
@@ -1681,8 +1675,7 @@ static void tess_dirop_batch_work(struct work_struct *work)
 	}
 	memset(reps, 0, (size_t)n * sizeof(*reps));
 	s = tess_mount_get(w->fs_id);
-	if (!s || !READ_ONCE(s->mounted) || READ_ONCE(s->expelled) ||
-	    READ_ONCE(s->withdrawn)) {
+	if (!s || tess_mount_refuses(s, TESS_WANT_BACKGROUND)) {
 		for (i = 0; i < n; i++)
 			reps[i].flags = TESS_DIRR_NOT_METANODE;
 	} else {

@@ -362,6 +362,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                     to,
                     alt,
                     len,
+                    spare: false,
                 });
                 self.tx.x().owners.push((to, ino, logical));
             }
@@ -533,6 +534,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 to,
                 alt,
                 len: old_bytes,
+                spare: false,
             });
             self.tx.x().owners.push((to, ino, logical));
         }
@@ -852,7 +854,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             // overwrite of an already-written block (§7.6).
             if ptr.flags & ptr_flags::UNWRITTEN == 0 && ptr.flags & ptr_flags::HAS_CSUM != 0 {
                 ptr.clear_data_csum();
-                self.tx.x().csum_cleared = true;
+                self.tx.x().commit_first = true;
                 ptr_dirty = true;
             }
             let miss = self.copies_on_down(&ptr) & !ptr.flags & ptr_flags::STALE_MASK;
@@ -864,7 +866,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 ptr.flags |= miss;
                 ptr_dirty = true;
                 // On the missed-update list of the down disks (§12.4).
-                self.tx.x().short.push(ino);
+                let x = self.tx.x();
+                x.short.push(ino);
+                x.marked_stale = true;
             }
             if ptr_dirty {
                 self.set_ptr(ino, gen_, at, &ptr)?;
@@ -1046,11 +1050,13 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             return Ok(*p);
         }
         if clear_csum {
-            self.tx.x().csum_cleared = true;
+            self.tx.x().commit_first = true;
         }
         if miss != 0 {
             // On the missed-update list of the down disks (§12.4).
-            self.tx.x().short.push(ino);
+            let x = self.tx.x();
+            x.short.push(ino);
+            x.marked_stale = true;
         }
         Ok(self
             .remap(ino, logical, |q| {
@@ -2082,7 +2088,10 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             .filter(|a| a.disk != d)
             .collect();
         let down = self.alloc.down_snapshot();
-        let (from, from_alt) = match self.meta_src(p, d)? {
+        let src = self.meta_src(p, d)?;
+        // Until one of the copies made here is written, unless one stays.
+        let mut spare = src.is_some();
+        let (from, from_alt) = match src {
             Some(s) => s,
             // Only on `d`: readable while it is up.
             None if !down.contains(&d) => {
@@ -2120,7 +2129,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 to: self.loc(to)?,
                 alt: super::cache::Alts::NONE,
                 len: bs,
+                spare,
             });
+            spare = true;
             if let Some(s) = np.addr.get_mut(slot) {
                 *s = to;
             }
@@ -2201,6 +2212,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 to,
                 alt: super::cache::Alts::NONE,
                 len: bs,
+                spare: true,
             });
             *n += 1;
         }
@@ -2225,6 +2237,7 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 to: tl,
                 alt: super::cache::Alts::NONE,
                 len: bs,
+                spare: true,
             });
             if let Some(s) = np.addr.get_mut(slot) {
                 *s = to;
@@ -2481,7 +2494,10 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
             .filter(|a| a.disk != d)
             .collect();
         let down = self.alloc.down_snapshot();
-        let (from, from_alt) = match self.meta_src(p, d)? {
+        let src = self.meta_src(p, d)?;
+        // Until one of the copies made here is written, unless one stays.
+        let mut spare = src.is_some();
+        let (from, from_alt) = match src {
             Some(s) => s,
             None if !down.contains(&d) => {
                 let a = p
@@ -2519,7 +2535,9 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
                 to: self.loc(to)?,
                 alt: super::cache::Alts::NONE,
                 len: bs,
+                spare,
             });
+            spare = true;
             if let Some(s) = np.addr.get_mut(slot) {
                 *s = to;
             }

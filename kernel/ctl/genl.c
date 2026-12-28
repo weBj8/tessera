@@ -101,12 +101,14 @@ static int tess_set_membership(struct sk_buff *skb, struct genl_info *info)
 	if (!err) {
 		new_epoch = tess_node_epoch(tm.node);
 		n_rem = tess_node_take_removed(tm.node, rem, ARRAY_SIZE(rem));
+		tess_fence_view(new_epoch, n_rem != 0);
 	}
 	tess_ctl_unlock();
 	if (!err)
 		tess_recoveries_recheck();
-	if (!err)
-		tess_fence_after_view(new_epoch, rem, n_rem);
+	/* More than fit: every node's requests are waited for. */
+	if (!err && n_rem)
+		tess_fence_drain(rem, n_rem <= ARRAY_SIZE(rem) ? n_rem : 0);
 	return err;
 }
 
@@ -175,6 +177,22 @@ static int tess_set_lease_cmd(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		return err;
 	WRITE_ONCE(tm.lease_ms, lease);
+	/*
+	 * No time left: the view `epoch` follows, its disk states first
+	 * (§14.4). I/O under way is not waited for: it may hang on the very
+	 * disk that is down in that view, and would keep the view out.
+	 */
+	if (!valid) {
+		bool coming;
+
+		tess_ctl_lock();
+		coming = tess_node_view_coming(tm.node, epoch) != 0;
+		if (coming)
+			tess_view_seen(epoch);
+		tess_ctl_unlock();
+		if (coming)
+			return 0;
+	}
 	tess_set_lease(valid, epoch);
 	return 0;
 }
@@ -297,22 +315,47 @@ static int tess_disk_state_cmd(struct sk_buff *skb, struct genl_info *info)
  * Filesets (§16.2) of a file system mounted here, named by a path in it.
  * Creating one turns the empty directory `path` into its root.
  */
+static bool in_view(u32 node)
+{
+	struct tess_net_view *v;
+	bool in;
+
+	rcu_read_lock();
+	v = rcu_dereference(tm.view);
+	in = v && tess_view_peer(v, node);
+	rcu_read_unlock();
+	return in;
+}
+
+/* Whether another node uses the fileset (`drop`: tell them it is gone). One
+ * that does not answer may use it as long as it is in the view. */
 static int tess_fset_check_peers(struct tess_sb *s, u64 root_ino, u32 fset_id,
 				 bool drop)
 {
-	struct tess_dirop *op;
-	u32 peers[32];
-	u32 i, np;
+	struct tess_dirop *op = NULL;
+	u32 *peers = NULL;
+	u32 i, np, cap = 0;
 	int err = 0;
 
-	tess_lock(s);
-	np = tess_fs_peer_nodes(s->fs, peers, ARRAY_SIZE(peers));
-	tess_unlock(s);
+	for (;;) {
+		tess_lock(s);
+		np = tess_fs_peer_nodes(s->fs, peers, cap);
+		tess_unlock(s);
+		if (np <= cap)
+			break;
+		kvfree(peers);
+		cap = np;
+		peers = kvmalloc_array(cap, sizeof(*peers), GFP_KERNEL);
+		if (!peers)
+			return -ENOMEM;
+	}
 	if (!np)
-		return 0;
+		goto out;
 	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (!op)
-		return -ENOMEM;
+	if (!op) {
+		err = -ENOMEM;
+		goto out;
+	}
 	op->op = TESS_DIROP_FSET_CHECK;
 	op->dir = root_ino;
 	op->mode = fset_id;
@@ -321,14 +364,18 @@ static int tess_fset_check_peers(struct tess_sb *s, u64 root_ino, u32 fset_id,
 		struct tess_dir_reply r = {};
 		int c = tess_dir_call(peers[i], s->fs_id, op, &r);
 
-		if (c || (r.flags & TESS_DIRR_NOT_METANODE))
+		if (drop)
 			continue;
-		if (!drop && r.err) {
+		if (c)
+			err = in_view(peers[i]) ? -EBUSY : 0;
+		else if (!(r.flags & TESS_DIRR_NOT_METANODE))
 			err = r.err;
+		if (err)
 			break;
-		}
 	}
+out:
 	kfree(op);
+	kvfree(peers);
 	return err;
 }
 
@@ -1528,7 +1575,13 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&tm.lock);
 	tess_metrics_node(m, tm.node);
 	mutex_unlock(&tm.lock);
-	mutex_lock(&tm.mounts_lock);
+	/*
+	 * Nor for the list: whoever holds it may wait for a mount whose writer
+	 * waits for a failing disk to be declared down, which tesserad does by
+	 * this very reply.
+	 */
+	if (!mutex_trylock(&tm.mounts_lock))
+		goto failing;
 	list_for_each_entry(s, &tm.mounts, list) {
 		struct tess_counters c = {
 			.read_ops = atomic64_read(&s->cnt.read_ops),
@@ -1569,6 +1622,7 @@ static int tess_metrics_cmd(struct sk_buff *skb, struct genl_info *info)
 		tess_unlock(s);
 	}
 	mutex_unlock(&tm.mounts_lock);
+failing:
 	{
 		unsigned long t = jiffies;
 		int i;

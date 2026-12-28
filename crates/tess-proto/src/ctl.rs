@@ -86,7 +86,7 @@ pub mod mount_flags {
 #[derive(Wire, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub struct Lease {
-    /// Time left from now.
+    /// Time left from now. 0: the view `epoch` follows, its disk states first.
     pub valid_ms: u32,
     /// The cluster's lease duration (`lease_ms`): how long a failed node
     /// may still issue I/O after its last renewal.
@@ -150,9 +150,13 @@ pub struct Member {
     pub tcp: Endpoint,
     /// Additional data-network endpoints for multi-path failover (§13.1).
     pub extra_tcp: Vec<Endpoint>,
-    /// Bumped every time the node rejoins after being declared failed: a
-    /// new incarnation holds none of the old one's tokens (§14.3).
+    /// Raised every time the node's module was started anew or the node
+    /// rejoins after being declared failed: a new incarnation holds none of
+    /// the old one's tokens (§14.3).
     pub incarnation: u32,
+    /// The module this incarnation belongs to ([`boot_tag`]); 0: not
+    /// recorded.
+    pub boot: u64,
     /// Per-node X25519 identity public key (§20.2; all zero: legacy shared-key mode).
     pub pubkey: [u8; 32],
 }
@@ -165,6 +169,19 @@ impl Member {
         out.extend_from_slice(&self.extra_tcp);
         out
     }
+
+    /// Whether the module with `boot_id` may speak for this incarnation.
+    pub fn is_boot(&self, boot_id: &[u8; 16]) -> bool {
+        self.boot == 0 || self.boot == boot_tag(boot_id)
+    }
+}
+
+/// What the configuration and the views record of a module's boot id: its
+/// first half, never 0. A view of a thousand nodes has to fit one netlink
+/// attribute.
+pub fn boot_tag(boot_id: &[u8; 16]) -> u64 {
+    let (tag, _) = boot_id.split_at(8);
+    tag.iter().fold(0, |t, b| t << 8 | u64::from(*b)).max(1)
 }
 
 /// A membership view pushed by `tesserad` (`SET_MEMBERSHIP`, §14.3).

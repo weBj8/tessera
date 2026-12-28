@@ -121,6 +121,7 @@ impl DiskSet<'_> {
                 to,
                 alt,
                 len,
+                ..
             } => {
                 let mut b = vec![0u8; len as usize];
                 self.read_any(from, &from_alt, &mut b)?;

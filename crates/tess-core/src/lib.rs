@@ -11,12 +11,21 @@
 extern crate alloc;
 
 pub mod allocmgr;
+pub mod copies;
 pub mod cron;
 pub mod fs;
+pub mod join;
+pub mod mount;
 pub mod net;
 pub mod plock;
 pub mod policy;
+pub mod retry;
+pub mod reuse;
+pub mod revoke;
+pub mod scrub;
+pub mod serve;
 pub mod svc;
 pub mod sync;
 pub mod timing;
 pub mod tok;
+pub mod writeback;

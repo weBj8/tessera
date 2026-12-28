@@ -99,6 +99,8 @@ msgs! {
     /// manager shard before recovering `node` (§15.1, §15.5).
     pub struct TokFreezeWithdraw {
         pub node: NodeId,
+        /// Its mount withdrew: [`crate::catalog::EXT_LAST_XID`] says up to
+        /// which call id.
         pub withdraw: bool,
         pub min_epoch: u64,
     }

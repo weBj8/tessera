@@ -1997,6 +1997,9 @@ pub struct Copy {
     pub to: Loc,
     pub alt: Alts,
     pub len: u64,
+    /// Another copy of the block is good without this one: see
+    /// [`IoReq::Copy`](super::IoReq::Copy).
+    pub spare: bool,
 }
 
 /// A subblock range freed by a transaction on `(disk, block)`.
@@ -2024,7 +2027,7 @@ pub struct Effects {
     /// Partial-block zeroing of existing blocks whose stored data checksum was
     /// cleared in this transaction (§7.6): must run after the clearing commit.
     pub post_zero: Vec<(Loc, Alts, u64)>,
-    pub csum_cleared: bool,
+    pub commit_first: bool,
     pub copy: Vec<Copy>,
     pub data: Vec<(Loc, Alts, Vec<u8>)>,
     pub freed: Vec<FreedSpan>,
@@ -2083,14 +2086,18 @@ pub struct TxExtra {
     pub ifile_root: Option<tess_format::addr::BlockPtr>,
     pub owners: Vec<(Loc, u64, u64)>,
     pub short: Vec<u64>,
+    /// A copy on a down disk went stale for the write it is mapped for.
+    pub marked_stale: bool,
     pub seg_free: Vec<((u32, u32), u32)>,
     pub ino_used: Vec<(u32, u32)>,
     pub ino_delta: i64,
     pub allocated_disks: Vec<u32>,
     pub alloc_hints: Option<alloc::boxed::Box<AllocHints>>,
-    /// At least one block pointer had `ptr_flags::HAS_CSUM` cleared (§7.6):
-    /// the journal must commit before data overwrites or partial zeroing.
-    pub csum_cleared: bool,
+    /// The journal must commit before the data writes this was mapped for:
+    /// a block pointer had `ptr_flags::HAS_CSUM` cleared (§7.6; also before
+    /// partial zeroing), or a stale bit set for a write of another node
+    /// (§12.4a).
+    pub commit_first: bool,
     /// Partial-block zeroing queued after a `HAS_CSUM` clear commits (§7.6).
     pub post_zero: Vec<(Loc, Alts, u64)>,
 }
@@ -2108,10 +2115,10 @@ impl Tx {
         !self.w.is_empty()
     }
 
-    /// Whether this transaction cleared `ptr_flags::HAS_CSUM` on any block.
+    /// Whether its commit must be durable before the data it maps is written.
     #[inline]
-    pub fn csum_cleared(&self) -> bool {
-        self.x.as_ref().is_some_and(|x| x.csum_cleared)
+    pub fn commit_first(&self) -> bool {
+        self.x.as_ref().is_some_and(|x| x.commit_first)
     }
 
     /// Whether this transaction queued post-commit partial-block zeroing.
@@ -2371,6 +2378,12 @@ impl Tx {
         self.w.is_empty() && self.zero.is_empty() && self.data.is_empty() && self.freed.is_empty()
     }
 
+    /// The bytes of the units it changed: at most what it adds to
+    /// [`Cache::dirty_bytes`].
+    pub fn bytes(&self) -> u64 {
+        self.w.values().map(|(d, _)| d.len() as u64).sum()
+    }
+
     /// Drop an aborted transaction: its modified unit copies go back to bucket spare pools.
     #[inline(never)]
     pub fn discard<L: LockBackend>(&mut self, cache: &Cache<L>) {
@@ -2422,7 +2435,7 @@ impl Tx {
         Effects {
             zero: self.zero,
             post_zero: x.post_zero,
-            csum_cleared: x.csum_cleared,
+            commit_first: x.commit_first,
             copy: self.copy,
             data: self.data,
             owners: x.owners,
@@ -2723,7 +2736,7 @@ impl Tx {
         Ok(Effects {
             zero: self.zero,
             post_zero: x.post_zero,
-            csum_cleared: x.csum_cleared,
+            commit_first: x.commit_first,
             copy: self.copy,
             data: self.data,
             owners: x.owners,

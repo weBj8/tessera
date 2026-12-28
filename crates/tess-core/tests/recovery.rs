@@ -348,6 +348,7 @@ impl Sim {
                         tcp: Endpoint::v4([10, 0, 0, n as u8 + 1], 1191),
                         extra_tcp: Vec::new(),
                         incarnation,
+                        boot: 0,
                         pubkey: [0; 32],
                     })
                 })

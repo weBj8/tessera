@@ -56,8 +56,9 @@
 
 /**
  * Node `from` failed holding tokens of file system `fs_id` served here:
- * replay its journal ([`fs::tess_fs_open_recovery`]) after the lease wait
- * unless `mode` is 1 (it rebooted), then call [`tess_node_recovered`].
+ * replay its journal ([`fs::tess_fs_open_recovery`]) once the NSD servers have
+ * drained its requests, then call [`tess_node_recovered`]. `mode` 1: it
+ * restarted.
  */
 #define TESS_ACT_RECOVER 9
 
@@ -219,6 +220,8 @@
 
 #define TESS_EBUSY -16
 
+#define TESS_ETIMEDOUT -110
+
 /**
  * A token holder failed and its journal is being recovered: retry.
  */
@@ -256,6 +259,31 @@
 #define TESS_REV_RETRY_FORCE_SYNC 11
 
 #define TESS_REV_FINISH 12
+
+/**
+ * Write the copy.
+ */
+#define TESS_COPY_WRITE 0
+
+/**
+ * Look again after `*pause_ms`.
+ */
+#define TESS_COPY_PAUSE 1
+
+/**
+ * Report its disk failing, then look again.
+ */
+#define TESS_COPY_REPORT 2
+
+/**
+ * Its disk is down: skipped, as long as [`tess_miss_stands`].
+ */
+#define TESS_COPY_MISSED 3
+
+/**
+ * It cannot be written, nor skipped: the write fails.
+ */
+#define TESS_COPY_FAIL 4
 
 /**
  * Longest name in a `tess_dirop`.
@@ -648,6 +676,36 @@
 #define TESS_TOK_REVOKING 2
 
 /**
+ * Ask once more, after the pause.
+ */
+#define TESS_PLOCK_AGAIN 0
+
+/**
+ * Another lock is in the way.
+ */
+#define TESS_PLOCK_CONFLICT 1
+
+/**
+ * The home cannot be asked: [`tess_fs_plock_gave_up`].
+ */
+#define TESS_PLOCK_GIVE_UP 2
+
+/**
+ * Ask the home.
+ */
+#define TESS_PLOCK_ASK 0
+
+/**
+ * An unlock, done on this node: [`tess_fs_plock_gave_up`] notes it.
+ */
+#define TESS_PLOCK_NOTE 1
+
+/**
+ * The mount takes no such request any more.
+ */
+#define TESS_PLOCK_REFUSE 2
+
+/**
  * Keys `tess_fs_tok_reclaim` relinquishes at most in one call.
  */
 #define TESS_RECLAIM_BATCH 128
@@ -743,6 +801,149 @@
 #define TESS_SNAP_LIST 2
 
 /**
+ * Bits of a mount's state (`tess_core::mount::MountState`).
+ */
+#define TESS_MOUNT_UP 1
+
+#define TESS_MOUNT_STOPPING 2
+
+#define TESS_MOUNT_EXPELLED 4
+
+#define TESS_MOUNT_WITHDRAWN 8
+
+#define TESS_MOUNT_ERRORS_SHUTDOWN 16
+
+/**
+ * An operation that changes nothing wants to start.
+ */
+#define TESS_WANT_READ 0
+
+/**
+ * An operation that changes something.
+ */
+#define TESS_WANT_CHANGE 1
+
+/**
+ * Work the node does by itself.
+ */
+#define TESS_WANT_BACKGROUND 2
+
+/**
+ * The super block turns read-only.
+ */
+#define TESS_FAIL_READ_ONLY 1
+
+/**
+ * The mount withdraws.
+ */
+#define TESS_FAIL_WITHDRAW 2
+
+/**
+ * The file system manager is told of that in the background.
+ */
+#define TESS_FAIL_TELL 4
+
+/**
+ * It was freed: drop its pages unwritten and mark it dead.
+ */
+#define TESS_VISIT_DISCARD 0
+
+/**
+ * Write it back, then ask `tess_range_visit_written`.
+ */
+#define TESS_VISIT_WRITE 1
+
+/**
+ * Drop its pages in the range.
+ */
+#define TESS_VISIT_DROP 2
+
+/**
+ * Its pages stay.
+ */
+#define TESS_VISIT_KEEP 3
+
+/**
+ * Not (any more) an orphan to free.
+ */
+#define TESS_FREE_LEAVE 0
+
+/**
+ * Drop this node's own pages of it first, then look again.
+ */
+#define TESS_FREE_DROP_PAGES 1
+
+/**
+ * Free it.
+ */
+#define TESS_FREE_NOW 2
+
+/**
+ * Commit.
+ */
+#define TESS_RANGE_COMMIT 1
+
+/**
+ * Checkpoint.
+ */
+#define TESS_RANGE_CHECKPOINT 2
+
+/**
+ * Give the bytes up.
+ */
+#define TESS_RANGE_END 3
+
+/**
+ * [`tess_scrub_repair`]: there is nothing to repair.
+ */
+#define TESS_SCRUB_NOTHING -1
+
+/**
+ * No copy passes its checksum.
+ */
+#define TESS_SCRUB_NONE_VALID -2
+
+/**
+ * Data without a checksum differs and the operator chose no disk.
+ */
+#define TESS_SCRUB_UNDECIDED -3
+
+/**
+ * Every readable copy is on a disk the operator distrusts.
+ */
+#define TESS_SCRUB_ALL_EXCLUDED -4
+
+/**
+ * The write has ended or never will run.
+ */
+#define TESS_SETTLE_DONE 0
+
+/**
+ * Ask its server (`TESS_SERVE_SETTLE`), again after a pause.
+ */
+#define TESS_SETTLE_ASK 1
+
+/**
+ * Leave it counted as under way and ask later.
+ */
+#define TESS_SETTLE_LATER 2
+
+/**
+ * Replay the journal.
+ */
+#define TESS_FENCE_REPLAY 0
+
+/**
+ * Replay it once the failed node's lease is over for certain.
+ */
+#define TESS_FENCE_AFTER_LEASE 1
+
+/**
+ * Another round.
+ */
+#define TESS_FENCE_AGAIN 2
+
+/**
  * Most extra keys of [`tess_node_tok_acquire_with`].
  */
 #define TESS_TOK_EXTRA_MAX 63
@@ -765,6 +966,71 @@
 #define TESS_FAST_FRAME 1
 
 #define TESS_FAST_DIRECT 2
+
+/**
+ * Blocks not written yet at which a pass waits, its own and the mount's.
+ */
+#define TESS_WB_OUT 512
+
+/**
+ * Blocks written but not marked written yet at which a pass waits.
+ */
+#define TESS_WB_MARKS 4096
+
+/**
+ * A whole block, the one after the open group's last.
+ */
+#define TESS_WB_FOLLOWS 0
+
+/**
+ * A whole block, another one.
+ */
+#define TESS_WB_BLOCK 1
+
+/**
+ * Part of a block.
+ */
+#define TESS_WB_PART 2
+
+/**
+ * The pass is at its end.
+ */
+#define TESS_WB_END 3
+
+/**
+ * Hand out the open group, then ask again.
+ */
+#define TESS_WB_SUBMIT 0
+
+/**
+ * Wait for `TESS_WB_OUT` of the pass, then ask again.
+ */
+#define TESS_WB_WAIT_PASS 1
+
+/**
+ * Wait for `TESS_WB_OUT` of the mount, then ask again.
+ */
+#define TESS_WB_WAIT_MOUNT 2
+
+/**
+ * Wait for `TESS_WB_MARKS`, then ask again.
+ */
+#define TESS_WB_WAIT_MARKS 3
+
+/**
+ * Hand out the batch by itself.
+ */
+#define TESS_WB_ALONE 4
+
+/**
+ * It joins the open group, or begins one.
+ */
+#define TESS_WB_JOIN 5
+
+/**
+ * Nothing is left.
+ */
+#define TESS_WB_DONE 6
 
 /**
  * Opaque streaming BLAKE2s-256 hasher for discarded bulk payloads (§20.2).
@@ -816,6 +1082,16 @@ struct tess_op_read;
  * Opaque per-connection incoming parser/MAC handle (owned by `conn_rx`).
  */
 struct tess_rx_cipher;
+
+/**
+ * The requests an NSD server has under way; under `tm.serve_lock`.
+ */
+struct tess_serving;
+
+/**
+ * Memory for a [`tess_serving`] to grow into.
+ */
+struct tess_serving_spare;
 
 /**
  * Opaque detached bucket of a mount's local token cache (§11.2).
@@ -876,7 +1152,10 @@ struct tess_action {
   uint64_t key_ino;
   uint64_t ticket;
   uint32_t serve_op;
-  uint32_t nsd;
+  /**
+   * The disk of `TESS_ACT_SERVE`.
+   */
+  uint8_t nsd_id[16];
   uint64_t off;
   /**
    * The bytes `[range_start, range_end)` of a range key granted
@@ -961,6 +1240,16 @@ struct tess_meta_revoke_action {
   uint8_t forget_dir;
   uint8_t forget_acls;
   uint8_t _pad[3];
+};
+
+/**
+ * The tries of the write of one copy, zero before the first
+ * (`tess_core::copies::CopyTries`).
+ */
+struct tess_copy_tries {
+  uint32_t paused_ms;
+  uint64_t failing_since;
+  uint64_t reported_at;
 };
 
 struct tess_ts {
@@ -1058,7 +1347,7 @@ struct tess_loc {
 };
 
 /**
- * Distinct NSD server entry of a prepared file system, used by journal
+ * A disk of a prepared file system and its server, used by journal
  * recovery to wait for reachable NSD servers to confirm view drain (§14.4).
  */
 struct tess_fs_server {
@@ -1094,6 +1383,11 @@ struct tess_io {
    * The other copies of the source of a `TESS_IO_COPY`.
    */
   struct tess_copy src_alt[2];
+  /**
+   * A `TESS_IO_COPY` whose block has a good copy without this one: it may
+   * be missed.
+   */
+  uint8_t spare;
 };
 
 /**
@@ -1263,6 +1557,34 @@ struct tess_statfs {
 };
 
 /**
+ * The tries of one POSIX lock request, zero before the first.
+ */
+struct tess_plock_tries {
+  /**
+   * How long the home has not said anything of use.
+   */
+  uint32_t silent_ms;
+  /**
+   * One of them may have been granted, or may still be.
+   */
+  uint8_t lost;
+};
+
+/**
+ * A POSIX lock, or a request for one (§11.9): bytes `start..=end` of `ino`,
+ * `kind` 0 unlock, 1 read, 2 write, for lock owner `owner` (unique on this
+ * node) of process `pid`.
+ */
+struct tess_plock {
+  uint64_t ino;
+  uint64_t owner;
+  uint64_t start;
+  uint64_t end;
+  uint32_t pid;
+  uint32_t kind;
+};
+
+/**
  * `POOL` request fields for the kernel.
  */
 struct tess_pool_req {
@@ -1342,6 +1664,79 @@ struct tess_fileset_req {
 };
 
 /**
+ * The tries of one token request; starts zeroed.
+ */
+struct tess_tok_tries {
+  uint32_t waited_ms;
+  uint32_t pause_ms;
+};
+
+/**
+ * The answer to a revoke of a `Flock` or `Open` token.
+ */
+struct tess_held_reply {
+  uint64_t seq;
+  /**
+   * The mode kept (`TESS_MODE_*`).
+   */
+  uint32_t kept;
+  /**
+   * A lock or an open file here uses the token.
+   */
+  uint8_t in_use;
+  /**
+   * It was given up: wake who waits for the key.
+   */
+  uint8_t given_up;
+};
+
+/**
+ * A revoke of bytes of a file (`tess_core::revoke::RangeRevoke`).
+ */
+struct tess_range_revoke {
+  /**
+   * The mode given up, and the one that stays (`TESS_MODE_*`).
+   */
+  uint32_t held;
+  uint32_t keep;
+  /**
+   * The first error.
+   */
+  int32_t err;
+  /**
+   * The last step, 0 before the first.
+   */
+  uint32_t last;
+  /**
+   * The node reads the bytes no more.
+   */
+  uint8_t gone;
+};
+
+/**
+ * What the scrub read of one copy (`tess_core::scrub::CopyRead`).
+ */
+struct tess_scrub_copy {
+  uint64_t version;
+  uint8_t readable;
+  uint8_t sum_ok;
+  uint8_t same;
+  uint8_t excluded;
+};
+
+/**
+ * A round of asking the servers of a file system's disks whether the view is
+ * fenced, zero at first (`tess_core::serve::FenceRound`).
+ */
+struct tess_fence_round {
+  uint32_t server;
+  uint8_t settled;
+  uint8_t no_disk;
+  uint8_t again;
+  uint8_t lease;
+};
+
+/**
  * One CRC- and MAC-verified frame produced by [`tess_rx_cipher_step`].
  */
 struct tess_fast_frame {
@@ -1401,6 +1796,20 @@ struct tess_fast_nsd_req {
   uint64_t off;
   uint64_t size;
   uint32_t data_crc;
+};
+
+/**
+ * What a writeback pass does next.
+ */
+struct tess_wb_next {
+  /**
+   * `TESS_WB_SUBMIT` to `TESS_WB_DONE`.
+   */
+  uint32_t act;
+  /**
+   * Blocks of the mount that are out from this step on.
+   */
+  uint32_t count;
 };
 
 /**
@@ -1573,6 +1982,16 @@ void tess_node_tick(struct tess_node *n, uint64_t now_ns);
 bool tess_node_view_behind(const struct tess_node *n);
 
 /**
+ * The daemon is about to install the view `epoch`, its disk states first
+ * ([`tess_core::net::Node::view_coming`]). 1: disk I/O waits from now on for
+ * a lease of that view; 0: nothing new.
+ *
+ * # Safety
+ * `n` must be live and not in use elsewhere (`tm.lock`).
+ */
+uint8_t tess_node_view_coming(struct tess_node *n, uint64_t epoch);
+
+/**
  * Register an accepted connection; returns its id.
  *
  * # Safety
@@ -1731,6 +2150,32 @@ void tess_revoke_sm_init(struct tess_meta_revoke_sm *sm, uint32_t key_type, uint
 void tess_revoke_sm_next(struct tess_meta_revoke_sm *sm,
                          const struct tess_meta_revoke_input *inp,
                          struct tess_meta_revoke_action *out);
+
+/**
+ * What to do next (`TESS_COPY_*`) about a copy whose disk is seen in state
+ * `disk` (`TESS_DISK_*`). `behind`: a peer has a newer view, looked at before
+ * `disk`; `failed`: a try just failed; `stopped`: the mount does no I/O any
+ * more; `now_ms`: never 0. A copy failing on a recovering disk is reported
+ * after `report_ms`; the write fails after `fail_ms`.
+ *
+ * # Safety
+ * `t` and `pause_ms` must be valid.
+ */
+uint32_t tess_copy_next(struct tess_copy_tries *t,
+                        uint32_t disk,
+                        uint8_t behind,
+                        uint8_t failed,
+                        uint8_t stopped,
+                        uint64_t now_ms,
+                        uint32_t report_ms,
+                        uint32_t fail_ms,
+                        uint32_t *pause_ms);
+
+/**
+ * Whether a copy on a disk in state `disk` may stay skipped now that the
+ * others are done (`tess_core::copies::miss_stands`).
+ */
+uint8_t tess_miss_stands(uint32_t disk, uint8_t behind);
 
 /**
  * Current `(node_id, incarnation)` of `n` (0, 0 before join), for tagging
@@ -1988,9 +2433,9 @@ int32_t tess_fs_disk_join(struct tess_fs *f, uint32_t index, uint64_t data_start
 struct tess_fs *tess_fs_open(struct tess_node *n, const uint8_t *name, size_t len);
 
 /**
- * Fill `out[..cap]` with the distinct NSD servers hosting non-`Down` disks
- * of the prepared file system `fs_id`, returning the number of entries
- * written. Also writes `*local_node` (if non-null) and `*epoch_out` (if
+ * Fill `out[..cap]` with the non-`Down` disks of the prepared file system
+ * `fs_id`, server by server, returning how many there are, also if not all
+ * fit. Also writes `*local_node` (if non-null) and `*epoch_out` (if
  * non-null).
  *
  * # Safety
@@ -2144,6 +2589,15 @@ int32_t tess_fs_disk_nsd(const struct tess_fs *f, uint32_t index, uint32_t membe
  * `f` must be live; `out` writable.
  */
 bool tess_fs_pop_io(struct tess_fs *f, struct tess_io *out);
+
+/**
+ * Whether commit `c` itself lists the copies it misses on `disk` (it was down
+ * when `c` was built): nothing to record then.
+ *
+ * # Safety
+ * As [`tess_commit_pop_io`].
+ */
+uint8_t tess_commit_lists(const struct tess_commit *c, uint32_t disk);
 
 /**
  * Commit every dirty metadata unit, the I/O to be run by the caller
@@ -2764,8 +3218,29 @@ int32_t tess_fs_alloc_range(struct tess_fs *f, uint64_t ino, uint64_t first, uin
 void tess_fs_missed_copy(struct tess_fs *f, uint32_t disk, uint64_t off, uint64_t len);
 
 /**
+ * The copy at `disk`/`off` of `len` bytes of metadata missed their write: the
+ * owners of what it held go on the missed-update list with the next commit
+ * (§12.4).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+void tess_fs_missed_meta(struct tess_fs *f, uint32_t disk, uint64_t off, uint64_t len);
+
+/**
+ * Hold the barrier (§12.4) for the misses recorded next, in the same hold of
+ * the mount lock.
+ *
+ * # Safety
+ * `f` must be live.
+ */
+int32_t tess_fs_miss_begin(struct tess_fs *f);
+
+/**
  * A data write to block `logical` of `ino` missed its copy at
- * `disk`/`off` (§12.7): marked stale before the next commit.
+ * `disk`/`off` (§12.7): marked stale before the next commit. The last look
+ * at the disk's state and this are one hold of the mount lock, after
+ * `tess_fs_miss_begin`.
  *
  * # Safety
  * `f` must be live.
@@ -2843,13 +3318,14 @@ void tess_fs_intent_stats(struct tess_fs *f, uint64_t *out);
 uint32_t tess_fs_intent_rotate(struct tess_fs *f);
 
 /**
- * Load the inodes a repair of `disk` visits (§12.7, from the
- * missed-update lists); `*full`: every inode. Takes the barrier in `XW`.
+ * Load the inodes the repair job of `arg` (a disk, `TESS_REPAIR_ALL`)
+ * visits (§12.7, from the missed-update lists); `*full`: every inode.
+ * Takes the barrier in `XW`.
  *
  * # Safety
  * `f` must be live; `full` writable.
  */
-int32_t tess_fs_load_repair_scope(struct tess_fs *f, uint32_t disk, bool *full);
+int32_t tess_fs_load_repair_scope(struct tess_fs *f, uint32_t arg, bool *full);
 
 /**
  * [`tess_fs_inodes_from`] for a repair of `disk`: only the inodes it
@@ -3732,20 +4208,93 @@ void tess_fs_tok_report(struct tess_fs *f,
                         uint64_t cursor);
 
 /**
- * A POSIX lock request of this mount was granted (or a lock cleared):
- * keep it for reports to a new lock home (§11.9). `kind` and the range
- * as in [`tess_node_plock`].
+ * Whether a POSIX lock request starts (`TESS_PLOCK_ASK`, ...) on a mount in
+ * the state given (`tess_core::plock::Standing`). `test`: `F_GETLK`.
+ */
+uint32_t tess_plock_start(uint8_t node_expelled,
+                          uint8_t stopped,
+                          uint8_t withdrawn,
+                          uint8_t test,
+                          uint32_t kind);
+
+/**
+ * Before the home is told of what this mount holds: one that stopped holds
+ * nothing any more. 0: there is nothing to tell, the locks go with the node.
  *
  * # Safety
  * `f` must be live.
  */
-void tess_fs_plock_held(struct tess_fs *f,
-                        uint64_t ino,
-                        uint64_t owner,
-                        uint32_t pid,
-                        uint64_t start,
-                        uint64_t end,
-                        uint32_t kind);
+uint8_t tess_fs_plock_settles(struct tess_fs *f,
+                              uint8_t node_expelled,
+                              uint8_t stopped,
+                              uint8_t withdrawn);
+
+/**
+ * What to do (`TESS_PLOCK_*`) after a try for a POSIX lock ended with `err`,
+ * or was granted by a home that does not count (0: [`tess_fs_plock_held`]
+ * said so). `wait`: for a lock in the way to go; `took_ms`: since the try
+ * before ended; `limit_ms`: how long to go on without a home.
+ *
+ * # Safety
+ * `t` must be valid.
+ */
+uint32_t tess_plock_failed(struct tess_plock_tries *t,
+                           int32_t err,
+                           uint8_t wait,
+                           uint32_t took_ms,
+                           uint32_t limit_ms);
+
+/**
+ * Whether a signal may end the tries for a POSIX lock of `kind`; `dying`: one
+ * that ends the process.
+ *
+ * # Safety
+ * `t` must be valid.
+ */
+uint8_t tess_plock_may_stop(const struct tess_plock_tries *t, uint32_t kind, uint8_t dying);
+
+/**
+ * A POSIX lock request of this mount was granted (or a lock cleared):
+ * keep it for reports to a new lock home (§11.9). `view`: what
+ * [`crate::svc::tess_node_plock`] put there. 0: a new home does not know of
+ * it, the request has to be made again ([`tess_plock_failed`]).
+ *
+ * # Safety
+ * `f` must be live, `l` readable.
+ */
+uint8_t tess_fs_plock_held(struct tess_fs *f, uint64_t view, const struct tess_plock *l);
+
+/**
+ * The caller stops asking for `l` with no answer that counts. 1: the home has
+ * to be told what this mount holds ([`tess_fs_plock_next_unsure`]).
+ *
+ * # Safety
+ * `f` must be live, `l` and `t` readable.
+ */
+uint8_t tess_fs_plock_gave_up(struct tess_fs *f,
+                              const struct tess_plock *l,
+                              const struct tess_plock_tries *t);
+
+/**
+ * The next inode and lock owner whose locks the home has to be told of, after
+ * `*ino`, `*owner` unless `first`. 0: there is none.
+ *
+ * # Safety
+ * `f` must be live, `ino` and `owner` valid.
+ */
+uint8_t tess_fs_plock_next_unsure(struct tess_fs *f, uint8_t first, uint64_t *ino, uint64_t *owner);
+
+/**
+ * The request that tells the home of a lock `owner` has or has not on `ino`.
+ * 0: it knows of all.
+ *
+ * # Safety
+ * `f` must be live, `out` writable.
+ */
+uint8_t tess_fs_plock_to_settle(struct tess_fs *f,
+                                uint64_t ino,
+                                uint64_t owner,
+                                struct tess_plock *out);
 
 /**
  * Answer a `TokReport` for a file system not mounted here (nothing held).
@@ -4162,12 +4711,16 @@ uint32_t tess_fs_tok_cached(const struct tess_fs *f);
 
 /**
  * Record user inodes recently evicted by Linux VFS as preferred token reclaim
- * candidates (§9.5). Needs `tess_tok_all_lock`.
+ * candidates (§9.5). `cached`: 1 for those of which an inode with pages is
+ * cached, looked up under the lock. Needs `tess_tok_all_lock`.
  *
  * # Safety
- * `f` must be live; `inos` readable for `n` entries.
+ * `f` must be live; `inos` and `cached` readable for `n` entries.
  */
-void tess_fs_tok_note_evicted(struct tess_fs *f, const uint64_t *inos, uint32_t n);
+void tess_fs_tok_note_evicted(struct tess_fs *f,
+                              const uint64_t *inos,
+                              const uint8_t *cached,
+                              uint32_t n);
 
 /**
  * Token reclaim goes on now, not after its pause: the cap changed (§9.5).
@@ -4877,7 +5430,8 @@ int32_t tess_fs_fileset_activate_step(struct tess_fs *f,
 int32_t tess_fs_is_unlinked_ino(struct tess_fs *f, uint64_t ino, uint8_t *unlinked);
 
 /**
- * Unique non-zero peer node ids owning log slots of `f` (up to `cap`).
+ * The other nodes that own a log slot of `f`, each once: how many there are;
+ * the first `cap` of them in `out`.
  *
  * # Safety
  * `f` live; `out` writable for `cap` `u32`s when `cap > 0`.
@@ -5871,6 +6425,284 @@ void tess_debug_panic(void);
 #endif
 
 /**
+ * 0 if a mount in `st` (`TESS_MOUNT_*`) lets `want` (`TESS_WANT_*`) start,
+ * else the error it gets.
+ */
+int32_t tess_mount_refusal(uint32_t st, uint32_t want);
+
+/**
+ * The core refuses changes after an I/O error (`reads`: it still serves
+ * reads): what the mount does (`TESS_FAIL_*`).
+ */
+uint32_t tess_mount_failure(uint32_t st, uint8_t reads);
+
+/**
+ * Whether a mount that ends leaves its journal to another node; `unclean`:
+ * the journal may name what is not home; `locks`: a lock home may keep a lock
+ * for it.
+ */
+uint8_t tess_mount_leaves_withdrawn(uint32_t st, uint8_t unclean, uint8_t locks);
+
+/**
+ * Whether the background commit has something to do.
+ */
+uint8_t tess_mount_commit_now(uint32_t st, uint8_t missed, uint8_t committing, uint8_t due);
+
+/**
+ * Whether the commit a caller waited for saves it its own (§8.1).
+ */
+uint8_t tess_commit_covers(uint8_t full,
+                           uint8_t revoke,
+                           uint8_t missed,
+                           int64_t committed,
+                           int64_t mine);
+
+/**
+ * Whether what ended with `err` (a negated errno) may succeed when made
+ * again: the peer, the view or the token's holder may let it by then.
+ */
+uint8_t tess_err_passes(int32_t err);
+
+/**
+ * A try ended with `err`: the pause before the next one (ms), or 0 to give
+ * up with `err`.
+ *
+ * # Safety
+ * `t` must be a live `tess_tok_tries`.
+ */
+uint32_t tess_tok_again(struct tess_tok_tries *t, int32_t err);
+
+/**
+ * What a `Range` revoke does with a cached inode of the number
+ * (`TESS_VISIT_*`): `dead`, freed already; `held`, the mode given up;
+ * `keep`, the mode that stays.
+ */
+uint32_t tess_range_visit(uint8_t dead, uint32_t held, uint32_t keep);
+
+/**
+ * After `TESS_VISIT_WRITE`; `stale`: writing it showed that it was freed.
+ */
+uint32_t tess_range_visit_written(uint8_t stale, uint32_t keep);
+
+/**
+ * What to do next to free orphan `known` (a generation, 0: any)
+ * (`TESS_FREE_*`): `found` and `nlink` of the inode that has the number.
+ */
+uint32_t tess_free_step(uint32_t known, uint32_t found, uint32_t nlink, uint8_t dropped);
+
+/**
+ * Answer a revoke of a `Flock` or `Open` token that leaves at most `want`.
+ *
+ * # Safety
+ * `b` must be live and locked exclusively.
+ */
+struct tess_held_reply tess_tb_answer_held(struct tess_tok_bucket *b,
+                                           uint32_t key_type,
+                                           uint64_t ino,
+                                           uint32_t want,
+                                           uint64_t ticket);
+
+/**
+ * The bytes are held in `held` and no one uses them; the requester leaves at
+ * most `want`.
+ */
+struct tess_range_revoke tess_range_revoke_begin(uint32_t held, uint32_t want);
+
+/**
+ * One cached inode of the file was written back and dropped, or failed with
+ * `err`.
+ *
+ * # Safety
+ * `r` must be live.
+ */
+void tess_range_revoke_done(struct tess_range_revoke *r, int32_t err);
+
+/**
+ * The next step once every cached inode is done (`TESS_RANGE_*`): `in_log`,
+ * the journal names pieces that are home ([`crate::fs::tess_fs_data_in_log`]);
+ * `err`, how the last step ended (0 before the first).
+ *
+ * # Safety
+ * `r` must be live.
+ */
+uint32_t tess_range_revoke_next(struct tess_range_revoke *r, uint8_t in_log, int32_t err);
+
+/**
+ * The copy to repair the others of `c[..n]` (3 at most) from, or
+ * `TESS_SCRUB_*`.
+ *
+ * # Safety
+ * `c` readable for `n` elements.
+ */
+int32_t tess_scrub_repair(uint8_t meta,
+                          uint8_t summed,
+                          uint8_t chosen,
+                          const struct tess_scrub_copy *c,
+                          uint32_t n);
+
+struct tess_serving *tess_serving_new(void);
+
+/**
+ * # Safety
+ * `s` came from [`tess_serving_new`] and is not used any more, or is NULL.
+ */
+void tess_serving_free(struct tess_serving *s);
+
+/**
+ * Whether [`tess_serving_begin`] and [`tess_serving_refuse`] have room; if
+ * not, [`tess_serving_grow`] first.
+ *
+ * # Safety
+ * `s` must be live and locked.
+ */
+uint8_t tess_serving_has_room(const struct tess_serving *s);
+
+/**
+ * # Safety
+ * `s` must be live and locked.
+ */
+size_t tess_serving_capacity(const struct tess_serving *s);
+
+/**
+ * Allocate, without the lock, what a table of capacity `cap` grows into;
+ * NULL if there is no memory.
+ */
+struct tess_serving_spare *tess_serving_spare_new(size_t cap);
+
+/**
+ * Free `p`, with the memory [`tess_serving_grow`] left in it.
+ *
+ * # Safety
+ * `p` came from [`tess_serving_spare_new`] and is not used any more.
+ */
+void tess_serving_spare_free(struct tess_serving_spare *p);
+
+/**
+ * # Safety
+ * `s` must be live and locked, `p` live.
+ */
+void tess_serving_grow(struct tess_serving *s, struct tess_serving_spare *p);
+
+/**
+ * Request `xid` of node `from` came in: 0 and what [`tess_serving_end`]
+ * takes in `*slot`, or the status to refuse it with.
+ *
+ * # Safety
+ * `s` must be live and locked; `slot` writable.
+ */
+int32_t tess_serving_begin(struct tess_serving *s,
+                           uint32_t from,
+                           uint64_t xid,
+                           uint32_t op,
+                           uint32_t *slot);
+
+/**
+ * # Safety
+ * `s` must be live and locked.
+ */
+void tess_serving_end(struct tess_serving *s, uint32_t slot);
+
+/**
+ * Node `from` settles its write `xid`: it starts no more. Settled once
+ * [`tess_serving_runs`] is 0. 0 if there is no room.
+ *
+ * # Safety
+ * `s` must be live and locked.
+ */
+uint8_t tess_serving_refuse(struct tess_serving *s, uint32_t from, uint64_t xid, uint64_t now_ms);
+
+/**
+ * # Safety
+ * `s` must be live and locked.
+ */
+uint8_t tess_serving_runs(const struct tess_serving *s, uint32_t from, uint64_t xid);
+
+/**
+ * The last request that came in, for [`tess_serving_drained`].
+ *
+ * # Safety
+ * `s` must be live and locked.
+ */
+uint64_t tess_serving_generation(const struct tess_serving *s);
+
+/**
+ * Whether no request of the `n` nodes `removed` (of any node if `n` is 0)
+ * up to `generation` is under way.
+ *
+ * # Safety
+ * `s` must be live and locked; `removed` readable for `n` nodes.
+ */
+uint8_t tess_serving_drained(const struct tess_serving *s,
+                             const uint32_t *removed,
+                             uint32_t n,
+                             uint64_t generation);
+
+/**
+ * This node installed view `epoch` (called in the order of the views);
+ * `removes`: some members left, and [`tess_serving_drain_ended`] follows once
+ * their requests have ended. Returns the last fenced view (§14.4).
+ *
+ * # Safety
+ * `s` must be live and locked, or NULL.
+ */
+uint64_t tess_serving_view(struct tess_serving *s, uint64_t epoch, uint8_t removes);
+
+/**
+ * The requests of the members that one view removed have ended. Returns the
+ * last fenced view.
+ *
+ * # Safety
+ * `s` must be live and locked, or NULL.
+ */
+uint64_t tess_serving_drain_ended(struct tess_serving *s);
+
+/**
+ * Whether to ask `server` about its next disk.
+ *
+ * # Safety
+ * `r` must be valid.
+ */
+uint8_t tess_fence_ask(struct tess_fence_round *r, uint32_t server, uint8_t reachable);
+
+/**
+ * The server asked last answered `err` (0 or a negated errno, also of the
+ * call itself).
+ *
+ * # Safety
+ * `r` must be valid.
+ */
+void tess_fence_answer(struct tess_fence_round *r, int32_t err);
+
+/**
+ * What follows (`TESS_FENCE_*`) when all were asked.
+ *
+ * # Safety
+ * `r` must be valid.
+ */
+uint32_t tess_fence_next(const struct tess_fence_round *r);
+
+/**
+ * Whether a request runs (0), or the status to refuse it with
+ * (`tess_core::serve::admit`).
+ */
+int32_t tess_serve_admit(uint32_t op,
+                         uint8_t member,
+                         uint64_t epoch,
+                         uint64_t req_epoch,
+                         uint64_t fenced);
+
+/**
+ * What to do next about a write of unknown outcome (`TESS_SETTLE_*`).
+ * `asked`: its server was asked, and answered `err` (0 or a negated errno,
+ * also of the call itself).
+ */
+uint32_t tess_settle_step(uint8_t expelled,
+                          uint8_t server_left,
+                          uint8_t asked,
+                          int32_t err,
+                          uint8_t late);
+
+/**
  * Replace the disks this node serves (Wire-encoded [`ServeNsds`]).
  *
  * # Safety
@@ -5887,21 +6719,22 @@ int32_t tess_node_set_nsds(struct tess_node *n, const uint8_t *blob, size_t len)
 uint32_t tess_node_n_nsds(struct tess_node *n);
 
 /**
- * Device path of served disk `i` into `buf`; returns the length.
+ * Served disk `i`: its id into `id_out`, its device path into `buf`; returns
+ * the length of the path.
  *
  * # Safety
- * `n` must be live; `buf` writable for `cap` bytes.
+ * `n` must be live; `id_out` writable for 16 bytes, `buf` for `cap`.
  */
-int32_t tess_node_nsd_path(struct tess_node *n, uint32_t i, uint8_t *buf, size_t cap);
+int32_t tess_node_nsd(struct tess_node *n, uint32_t i, uint8_t *id_out, uint8_t *buf, size_t cap);
 
 /**
- * Check the two label copies read from served disk `i` (§6.1): it must
- * carry the label of the NSD configured there.
+ * Check the two label copies read from a device (§6.1): 0 if it carries the
+ * label of NSD `nsd_id`.
  *
  * # Safety
- * `n` must be live; `a`, `b` readable for `LABEL_SIZE` bytes.
+ * `nsd_id` readable for 16 bytes, `a` and `b` for `TESS_LABEL_SIZE`.
  */
-int32_t tess_node_nsd_label_ok(struct tess_node *n, uint32_t i, const uint8_t *a, const uint8_t *b);
+int32_t tess_nsd_label_ok(const uint8_t *nsd_id, const uint8_t *a, const uint8_t *b);
 
 /**
  * Answer a `TESS_ACT_SERVE`: `status` 0 or a negated errno, read data in
@@ -6052,26 +6885,22 @@ uint32_t tess_node_tok_extras(struct tess_node *n,
 
 /**
  * Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
- * (§11.9): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
- * 2 write, for lock owner `owner` (unique on this node) of process `pid`.
+ * (§11.9).
  * Completes with `TESS_ACT_NSD_DONE` for `cookie`: status `-EBUSY` when
  * a set conflicts; `data` the conflict (`TESS_PLOCK_CONFLICT_LEN` bytes:
  * node, kind, pid as u32, 4 zero bytes, start, end as u64), `size` 1 if
- * there is one.
+ * there is one. `view` gets the view the request goes out in, for
+ * [`crate::fs::tess_fs_plock_held`].
  *
  * # Safety
- * `n` live, `fs_id` 16 readable bytes.
+ * `n` live, `fs_id` 16 readable bytes, `l` readable, `view` writable.
  */
 int32_t tess_node_plock(struct tess_node *n,
                         uint64_t cookie,
                         const uint8_t *fs_id,
                         uint32_t op,
-                        uint64_t ino,
-                        uint64_t owner,
-                        uint32_t pid,
-                        uint64_t start,
-                        uint64_t end,
-                        uint32_t kind);
+                        const struct tess_plock *l,
+                        uint64_t *view);
 
 /**
  * Forget call `cookie` (its waiter gave up).
@@ -6213,6 +7042,7 @@ int32_t tess_tok_classify_fast(uint16_t op, const uint8_t *body, size_t body_len
 uint16_t tess_tok_shard_handle_fast(struct tess_tok_shard *shard,
                                     uint16_t op,
                                     uint32_t from,
+                                    uint64_t xid,
                                     uint64_t epoch,
                                     const uint8_t *body,
                                     size_t body_len,
@@ -6400,7 +7230,8 @@ void tess_node_touch_conn(struct tess_node *n,
                           uint64_t seen_epoch);
 
 /**
- * Export active fast-ready peer connections for RCU snapshot publication.
+ * Export active fast-ready peer connections for RCU snapshot publication, by
+ * ascending node id. Returns how many there are, also if not all fit.
  *
  * # Safety
  * `n` held under `tm.lock`; `peers_out` writable for `max_peers` entries.
@@ -6410,14 +7241,6 @@ uint32_t tess_node_peer_snap(struct tess_node *n,
                              uint32_t *local_out,
                              struct tess_peer_snap *peers_out,
                              uint32_t max_peers);
-
-/**
- * Export served NSD id `i` into `nsd_id_out` (16 bytes); returns 1 if valid.
- *
- * # Safety
- * `n` held under `tm.lock`; `nsd_id_out` writable for 16 bytes.
- */
-uint8_t tess_node_nsd_id(struct tess_node *n, uint32_t i, uint8_t *nsd_id_out);
 
 /**
  * Decode a verified `Svc::Nsd` request body outside `tm.lock`.
@@ -6483,5 +7306,16 @@ extern void tess_krwsem_wr_lock(void *r);
 #if defined(TESS_KERNEL)
 extern void tess_krwsem_wr_unlock(void *r);
 #endif
+
+/**
+ * What a writeback pass does with `batch` (`TESS_WB_FOLLOWS` to
+ * `TESS_WB_END`): `open` blocks are in its open group, `pending` of its blocks
+ * in groups or out; `out` and `marks` are the mount's.
+ */
+struct tess_wb_next tess_wb_step(uint32_t batch,
+                                 uint32_t open,
+                                 uint32_t pending,
+                                 uint32_t out,
+                                 uint32_t marks);
 
 #endif  /* TESS_KABI_H */

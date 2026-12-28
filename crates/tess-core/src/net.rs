@@ -172,7 +172,8 @@ pub enum Event {
         conn: ConnId,
         err: WireError,
     },
-    /// A `Hello` came from a node that is not a member or must not dial us.
+    /// A `Hello` came from a node that is not a member or must not dial us,
+    /// or from another module than the view's incarnation of it belongs to.
     Refused {
         conn: ConnId,
         node: NodeId,
@@ -765,11 +766,29 @@ impl Node {
         self.view.as_ref().map_or(0, |v| v.epoch)
     }
 
+    /// Forget that a peer was at a later view: a replay of a model decides
+    /// itself when this node hears of one (tests).
+    pub fn forget_seen_epoch(&mut self) {
+        self.seen_epoch = self.epoch();
+    }
+
     /// Whether a peer is already in a newer view than this node: its disk
     /// states may be out of date (a disk back up still down here), so a
     /// write skipping a copy waits for the new view.
     pub fn view_behind(&self) -> bool {
         self.seen_epoch > self.epoch()
+    }
+
+    /// The daemon is about to install the view `epoch`, its disk states first
+    /// (§14.4): from now on this node is behind it, as if a peer had named it.
+    /// Returns whether that is news to act on: not before the first view, nor
+    /// for one installed already.
+    pub fn view_coming(&mut self, epoch: u64) -> bool {
+        let coming = self.view.is_some() && epoch > self.epoch();
+        if coming {
+            self.seen_epoch = self.seen_epoch.max(epoch);
+        }
+        coming
     }
 
     /// `(local_node, local_incarnation)` of the current view, or `(0, 0)` before join.
@@ -802,6 +821,11 @@ impl Node {
     pub fn set_membership(&mut self, m: Membership, now_ns: u64) -> Result<(), TessErr> {
         self.now_ns = now_ns;
         m.check().map_err(|_| TessErr::Proto)?;
+        // Its node's incarnation is another module's: joining, this one would
+        // pass for it (§14.3).
+        if m.member(m.local).is_some_and(|l| !l.is_boot(&self.boot_id)) {
+            return Err(TessErr::Denied);
+        }
         let old_local_pub = self
             .view
             .as_ref()
@@ -901,6 +925,7 @@ impl Node {
                     if p.member.tcp != mem.tcp
                         || p.member.extra_tcp != mem.extra_tcp
                         || p.member.incarnation != mem.incarnation
+                        || (p.state == PeerState::Up && !mem.is_boot(&p.boot_id))
                         || peer_key_changed =>
                 {
                     // Endpoints or X25519 identity key changed: reconnect. Also
@@ -1537,6 +1562,11 @@ impl Node {
         }
     }
 
+    /// No call was made yet with a later id than this.
+    pub fn last_xid(&self) -> u64 {
+        self.next_xid - 1
+    }
+
     /// Send a request with an encoded `body` (plus extensions) to `dst`,
     /// which may be this node. The reply arrives as [`Action::Reply`] with
     /// the returned xid.
@@ -1990,7 +2020,7 @@ impl Node {
         let outgoing = self.conns.get(&conn).is_some_and(|c| c.outgoing);
         let aux = m.features & FEAT_AUX != 0;
         let peer_pool = m.features & FEAT_POOL != 0;
-        let ok_member = m.node < local && self.peers.contains_key(&m.node) && h.src == m.node;
+        let ok_member = m.node < local && self.peer_boot_ok(m.node, &m.boot_id) && h.src == m.node;
         let aux_ok = !aux
             || self.peers.get(&m.node).is_some_and(|p| {
                 p.state == PeerState::Up
@@ -2031,6 +2061,8 @@ impl Node {
             });
             self.reply_ping(conn, h, &r);
             self.pending_hello.insert(conn, (m.boot_id, PROTO_VERSION));
+            // As from any later frame: known before the peer counts as up.
+            self.seen_epoch = self.seen_epoch.max(h.mem_epoch);
             self.bind_accepted(conn, m.node);
             return;
         };
@@ -2098,6 +2130,11 @@ impl Node {
             // Acceptor proved knowledge of the pairwise key: its epoch is verified.
             self.note_peer_epoch(h.mem_epoch, true);
         }
+        if !self.peer_boot_ok(n, &m.boot_id) {
+            self.event(Event::Refused { conn, node: n });
+            self.drop_conn(conn);
+            return;
+        }
         if aux {
             let bound_ok = self.peers.get_mut(&n).is_some_and(|p| {
                 if p.state != PeerState::Up || p.boot_id != m.boot_id {
@@ -2133,6 +2170,14 @@ impl Node {
         } else {
             self.sync_aux(n);
         }
+    }
+
+    /// Whether `n` is a member and `boot_id` the module its incarnation in
+    /// the view belongs to, if the view says (§14.3).
+    fn peer_boot_ok(&self, n: NodeId, boot_id: &[u8; 16]) -> bool {
+        self.peers
+            .get(&n)
+            .is_some_and(|p| p.member.is_boot(boot_id))
     }
 
     fn mark_up(&mut self, n: NodeId, conn: ConnId, boot_id: [u8; 16], proto: u8) {
@@ -2517,6 +2562,12 @@ impl Node {
             .pending_hello
             .remove(&conn)
             .unwrap_or(([0; 16], PROTO_VERSION));
+        // The view may have changed since its `Hello`.
+        if !self.peer_boot_ok(n, &boot_id) {
+            self.event(Event::Refused { conn, node: n });
+            self.drop_conn(conn);
+            return;
+        }
         if aux {
             let added = self.peers.get_mut(&n).is_some_and(|p| {
                 if p.state != PeerState::Up

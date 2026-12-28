@@ -361,6 +361,11 @@ impl Journal {
         Ok(out)
     }
 
+    /// The current write epoch.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
     /// The writes of every epoch before the current one are done (the
     /// embedder counted them): close the intents last used then and start
     /// a new epoch. Returns the new epoch.
@@ -414,6 +419,15 @@ impl Journal {
 
     pub fn bytes(&self) -> u64 {
         self.n_pages() * LOG_PAGE_SIZE as u64
+    }
+
+    /// Whether `at` is in a copy of one of its blocks.
+    pub fn has_copy_at(&self, geo: &Geometry, at: Loc) -> bool {
+        let bs = geo.block_size() as u64;
+        let inside = |l: &Loc| l.disk == at.disk && l.off <= at.off && at.off < l.off + bs;
+        self.blocks.iter().any(|b| {
+            super::ptr_locs(geo, b).is_ok_and(|(l, alt)| inside(&l) || alt.iter().any(inside))
+        })
     }
 
     /// Page `i`'s location and its other copies.

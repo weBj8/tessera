@@ -15,6 +15,7 @@
 pub mod alloc;
 pub mod bmap;
 pub mod cache;
+mod commit_miss;
 pub mod dir;
 pub mod fileset;
 pub mod fsck;
@@ -26,6 +27,7 @@ pub mod names;
 pub mod opctx;
 mod ops;
 pub mod quota;
+mod room;
 pub mod snap;
 pub mod xattr;
 
@@ -918,7 +920,7 @@ impl<L: LockBackend> Ctx<'_, L> {
     /// is non-zero and differs from the inode's generation (§10.4).
     pub fn inode_gen(&mut self, ino: u64, expected_gen: u32) -> Result<DiskInode, FsError> {
         let d = self.inode(ino)?;
-        if expected_gen != 0 && d.generation != expected_gen {
+        if !crate::reuse::is_current(expected_gen, d.generation) {
             return Err(FsError::Stale);
         }
         Ok(d)

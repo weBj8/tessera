@@ -160,7 +160,7 @@ pub struct tess_fs {
     recover_files: alloc::collections::BTreeSet<u64>,
     /// POSIX locks this mount holds (node 0 = this node), reported to a
     /// new lock home (§11.9).
-    plocks: tess_core::plock::PlockTable,
+    plocks: tess_core::plock::HeldLocks,
     /// Opaque pointer to the kernel mount's `meta_rwsem` for lockdep assertions
     /// in `fs_mut` / `fs_shared` (null in user-space tests and before mount setup).
     lock_ctx: *const core::ffi::c_void,
@@ -250,6 +250,9 @@ pub struct tess_io {
     pub alt: [tess_copy; 2],
     /// The other copies of the source of a `TESS_IO_COPY`.
     pub src_alt: [tess_copy; 2],
+    /// A `TESS_IO_COPY` whose block has a good copy without this one: it may
+    /// be missed.
+    pub spare: u8,
 }
 
 /// One copy of a block (§12): disk 0 for none.
@@ -944,7 +947,7 @@ pub unsafe extern "C" fn tess_fs_open(
         data_end: alloc::vec![u64::MAX; n],
         mkfs: None,
         tok: new_tok_ptr(),
-        plocks: tess_core::plock::PlockTable::new(),
+        plocks: tess_core::plock::HeldLocks::new(),
         lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: false,
@@ -958,7 +961,7 @@ pub unsafe extern "C" fn tess_fs_open(
     }))
 }
 
-/// Distinct NSD server entry of a prepared file system, used by journal
+/// A disk of a prepared file system and its server, used by journal
 /// recovery to wait for reachable NSD servers to confirm view drain (§14.4).
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -969,9 +972,9 @@ pub struct tess_fs_server {
     pub nsd_id: [u8; 16],
 }
 
-/// Fill `out[..cap]` with the distinct NSD servers hosting non-`Down` disks
-/// of the prepared file system `fs_id`, returning the number of entries
-/// written. Also writes `*local_node` (if non-null) and `*epoch_out` (if
+/// Fill `out[..cap]` with the non-`Down` disks of the prepared file system
+/// `fs_id`, server by server, returning how many there are, also if not all
+/// fit. Also writes `*local_node` (if non-null) and `*epoch_out` (if
 /// non-null).
 ///
 /// # Safety
@@ -1004,40 +1007,27 @@ pub unsafe extern "C" fn tess_node_fs_nsd_servers(
     if out.is_null() || cap == 0 {
         return 0;
     }
-    let mut written: usize = 0;
-    for d in &p.disks {
-        if d.state == tess_proto::ctl::disk_state::DOWN
-            || d.state == tess_proto::ctl::disk_state::REMOVED
-        {
-            continue;
-        }
-        // Deduplicate by server node id.
-        let mut seen = false;
-        for i in 0..written {
-            // SAFETY: `out` is writable/readable for `written <= cap` entries.
-            if unsafe { (*out.add(i)).node } == d.server {
-                seen = true;
-                break;
-            }
-        }
-        if seen {
-            continue;
-        }
-        if written >= cap {
-            break;
-        }
+    let mut disks: Vec<_> = p
+        .disks
+        .iter()
+        .filter(|d| {
+            d.state != tess_proto::ctl::disk_state::DOWN
+                && d.state != tess_proto::ctl::disk_state::REMOVED
+        })
+        .collect();
+    disks.sort_unstable_by_key(|d| d.server);
+    for (i, d) in disks.iter().take(cap).enumerate() {
         let reachable = u8::from(n.svc.node().is_member(d.server));
-        // SAFETY: `written < cap`, caller guarantees `out` writable for `cap`.
+        // SAFETY: `i < cap`, caller guarantees `out` writable for `cap`.
         unsafe {
-            *out.add(written) = tess_fs_server {
+            *out.add(i) = tess_fs_server {
                 node: d.server,
                 reachable,
                 nsd_id: d.nsd_id,
             };
         }
-        written += 1;
     }
-    written as u32
+    disks.len() as u32
 }
 
 /// Whether `node_id` owns a log slot of the prepared file system `fs_id`
@@ -1099,7 +1089,7 @@ pub unsafe extern "C" fn tess_fs_open_recovery(
         data_end: alloc::vec![u64::MAX; n_disks],
         mkfs: None,
         tok: new_tok_ptr(),
-        plocks: tess_core::plock::PlockTable::new(),
+        plocks: tess_core::plock::HeldLocks::new(),
         lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: true,
@@ -1140,7 +1130,7 @@ pub unsafe extern "C" fn tess_fs_open_mkfs(blob: *const u8, len: usize) -> *mut 
             started: false,
         }),
         tok: new_tok_ptr(),
-        plocks: tess_core::plock::PlockTable::new(),
+        plocks: tess_core::plock::HeldLocks::new(),
         lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: false,
@@ -1177,7 +1167,7 @@ pub unsafe extern "C" fn tess_fs_open_add_disk(blob: *const u8, len: usize) -> *
         data_end: alloc::vec![u64::MAX; n],
         mkfs: None,
         tok: new_tok_ptr(),
-        plocks: tess_core::plock::PlockTable::new(),
+        plocks: tess_core::plock::HeldLocks::new(),
         lock_ctx: core::ptr::null(),
         held: Vec::new(),
         recovery: false,
@@ -1619,6 +1609,7 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
         src_off: 0,
         alt: [tess_copy::default(); 2],
         src_alt: [tess_copy::default(); 2],
+        spare: 0,
     };
     match r {
         IoReq::Read { loc, len, alt } => {
@@ -1650,6 +1641,7 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
             to,
             alt,
             len,
+            spare,
         } => {
             // `off`/`disk` are the destination, the source in `src_*`.
             io.kind = TESS_IO_COPY;
@@ -1657,6 +1649,7 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
             (io.src_disk, io.src_off) = (from.disk, from.off);
             io.alt = copies(&alt);
             io.src_alt = copies(&from_alt);
+            io.spare = u8::from(spare);
         }
     }
     io
@@ -1667,8 +1660,21 @@ fn to_io(r: IoReq, held: &mut Vec<u8>) -> tess_io {
 #[allow(non_camel_case_types)]
 pub struct tess_commit {
     c: tess_core::fs::CommitIo,
+    /// The disks whose misses its own group lists (none for a checkpoint).
+    lists: alloc::collections::BTreeSet<u32>,
     held: Vec<u8>,
     held_batch: Vec<Vec<u8>>,
+}
+
+/// Whether commit `c` itself lists the copies it misses on `disk` (it was down
+/// when `c` was built): nothing to record then.
+///
+/// # Safety
+/// As [`tess_commit_pop_io`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_commit_lists(c: *const tess_commit, disk: u32) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(unsafe { c.as_ref() }.is_some_and(|c| c.lists.contains(&disk)))
 }
 
 /// Commit every dirty metadata unit, the I/O to be run by the caller
@@ -1690,10 +1696,14 @@ pub unsafe extern "C" fn tess_fs_sync_begin(
         return TESS_EINVAL;
     };
     *out = core::ptr::null_mut();
-    result(f.fs().and_then(|x| x.sync_begin(full)), |c| {
+    let r = f
+        .fs()
+        .and_then(|x| Ok((x.sync_begin(full)?, x.commit_lists())));
+    result(r, |(c, lists)| {
         if let Some(c) = c {
             *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
                 c,
+                lists,
                 held: Vec::new(),
                 held_batch: Vec::new(),
             }));
@@ -1716,10 +1726,14 @@ pub unsafe extern "C" fn tess_fs_sync_begin_revoke(
         return TESS_EINVAL;
     };
     *out = core::ptr::null_mut();
-    result(f.fs().and_then(|x| x.sync_begin_revoke()), |c| {
+    let r = f
+        .fs()
+        .and_then(|x| Ok((x.sync_begin_revoke()?, x.commit_lists())));
+    result(r, |(c, lists)| {
         if let Some(c) = c {
             *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
                 c,
+                lists,
                 held: Vec::new(),
                 held_batch: Vec::new(),
             }));
@@ -1747,6 +1761,7 @@ pub unsafe extern "C" fn tess_fs_checkpoint_begin(
         if let Some(c) = c {
             *out = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(tess_commit {
                 c,
+                lists: alloc::collections::BTreeSet::new(),
                 held: Vec::new(),
                 held_batch: Vec::new(),
             }));
@@ -3238,8 +3253,38 @@ pub unsafe extern "C" fn tess_fs_missed_copy(f: *mut tess_fs, disk: u32, off: u6
     }
 }
 
+/// The copy at `disk`/`off` of `len` bytes of metadata missed their write: the
+/// owners of what it held go on the missed-update list with the next commit
+/// (§12.4).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_missed_meta(f: *mut tess_fs, disk: u32, off: u64, len: u64) {
+    // SAFETY: caller contract.
+    if let Some(x) = unsafe { fs(f) }.and_then(|f| f.fs.as_mut()) {
+        x.missed_meta(Loc::new(disk, off), len);
+    }
+}
+
+/// Hold the barrier (§12.4) for the misses recorded next, in the same hold of
+/// the mount lock.
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_miss_begin(f: *mut tess_fs) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    result(f.fs().and_then(|x| x.miss_begin()), |()| {})
+}
+
 /// A data write to block `logical` of `ino` missed its copy at
-/// `disk`/`off` (§12.7): marked stale before the next commit.
+/// `disk`/`off` (§12.7): marked stale before the next commit. The last look
+/// at the disk's state and this are one hold of the mount lock, after
+/// `tess_fs_miss_begin`.
 ///
 /// # Safety
 /// `f` must be live.
@@ -3392,25 +3437,32 @@ pub unsafe extern "C" fn tess_fs_intent_rotate(f: *mut tess_fs) -> u32 {
     }
 }
 
-/// Load the inodes a repair of `disk` visits (§12.7, from the
-/// missed-update lists); `*full`: every inode. Takes the barrier in `XW`.
+/// Load the inodes the repair job of `arg` (a disk, `TESS_REPAIR_ALL`)
+/// visits (§12.7, from the missed-update lists); `*full`: every inode.
+/// Takes the barrier in `XW`.
 ///
 /// # Safety
 /// `f` must be live; `full` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_load_repair_scope(
     f: *mut tess_fs,
-    disk: u32,
+    arg: u32,
     full: *mut bool,
 ) -> i32 {
     // SAFETY: caller contract.
     let Some(f) = (unsafe { fs(f) }) else {
         return TESS_EINVAL;
     };
+    let disk = arg & !TESS_REPAIR_ALL;
+    let r = f.fs().and_then(|x| {
+        if arg & TESS_REPAIR_ALL != 0 {
+            x.repair_every_inode(disk).map(|()| true)
+        } else {
+            x.load_repair_scope(disk)
+        }
+    });
     // SAFETY: caller contract.
-    result(f.fs().and_then(|x| x.load_repair_scope(disk)), |v| unsafe {
-        put(full, v)
-    })
+    result(r, |v| unsafe { put(full, v) })
 }
 
 /// [`tess_fs_inodes_from`] for a repair of `disk`: only the inodes it
@@ -5533,7 +5585,7 @@ pub unsafe extern "C" fn tess_fs_tok_report(
     let (page, next) = unsafe { f.tok_mut() }.report_page_for(from, mask, min_seq, cursor);
     // POSIX locks of the requested partitions with the first page.
     let plocks = if cursor == 0 {
-        f.plocks.of_node_mask(0, mask)
+        f.plocks.report(mask, min_seq)
     } else {
         Vec::new()
     };
@@ -5549,42 +5601,269 @@ pub unsafe extern "C" fn tess_fs_tok_report(
         .tok_report_reply(from, xid, page, next, plocks, unreplayed, failed);
 }
 
-/// A POSIX lock request of this mount was granted (or a lock cleared):
-/// keep it for reports to a new lock home (§11.9). `kind` and the range
-/// as in [`tess_node_plock`].
+/// A POSIX lock, or a request for one (§11.9): bytes `start..=end` of `ino`,
+/// `kind` 0 unlock, 1 read, 2 write, for lock owner `owner` (unique on this
+/// node) of process `pid`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tess_plock {
+    pub ino: u64,
+    pub owner: u64,
+    pub start: u64,
+    pub end: u64,
+    pub pid: u32,
+    pub kind: u32,
+}
+
+impl tess_plock {
+    pub(crate) fn lock(&self) -> Option<tess_proto::msg::Plock> {
+        let kind = u8::try_from(self.kind).ok()?;
+        (self.start <= self.end && kind <= tess_proto::msg::plock::WRITE).then_some(
+            tess_proto::msg::Plock {
+                ino: self.ino,
+                owner: self.owner,
+                pid: self.pid,
+                start: self.start,
+                end: self.end,
+                kind,
+            },
+        )
+    }
+}
+
+/// The tries of one POSIX lock request, zero before the first.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tess_plock_tries {
+    /// How long the home has not said anything of use.
+    pub silent_ms: u32,
+    /// One of them may have been granted, or may still be.
+    pub lost: u8,
+}
+
+/// Ask once more, after the pause.
+pub const TESS_PLOCK_AGAIN: u32 = 0;
+/// Another lock is in the way.
+pub const TESS_PLOCK_CONFLICT: u32 = 1;
+/// The home cannot be asked: [`tess_fs_plock_gave_up`].
+pub const TESS_PLOCK_GIVE_UP: u32 = 2;
+
+/// Ask the home.
+pub const TESS_PLOCK_ASK: u32 = 0;
+/// An unlock, done on this node: [`tess_fs_plock_gave_up`] notes it.
+pub const TESS_PLOCK_NOTE: u32 = 1;
+/// The mount takes no such request any more.
+pub const TESS_PLOCK_REFUSE: u32 = 2;
+
+/// Whether a POSIX lock request starts (`TESS_PLOCK_ASK`, ...) on a mount in
+/// the state given (`tess_core::plock::Standing`). `test`: `F_GETLK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_plock_start(
+    node_expelled: u8,
+    stopped: u8,
+    withdrawn: u8,
+    test: u8,
+    kind: u32,
+) -> u32 {
+    use tess_core::plock::{Standing, Start};
+    let Ok(kind) = u8::try_from(kind) else {
+        return TESS_PLOCK_REFUSE;
+    };
+    let s = Standing::of(node_expelled != 0, stopped != 0, withdrawn != 0);
+    match s.start(stopped != 0, test != 0, kind) {
+        Start::Ask => TESS_PLOCK_ASK,
+        Start::Note => TESS_PLOCK_NOTE,
+        Start::Refuse => TESS_PLOCK_REFUSE,
+    }
+}
+
+/// Before the home is told of what this mount holds: one that stopped holds
+/// nothing any more. 0: there is nothing to tell, the locks go with the node.
 ///
 /// # Safety
 /// `f` must be live.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_plock_settles(
+    f: *mut tess_fs,
+    node_expelled: u8,
+    stopped: u8,
+    withdrawn: u8,
+) -> u8 {
+    use tess_core::plock::Standing;
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs_mut(f) }) else {
+        return 0;
+    };
+    match Standing::of(node_expelled != 0, stopped != 0, withdrawn != 0) {
+        Standing::Holds => 1,
+        Standing::Releases => {
+            f.plocks.release_all();
+            1
+        }
+        Standing::Gone => 0,
+    }
+}
+
+/// What to do (`TESS_PLOCK_*`) after a try for a POSIX lock ended with `err`,
+/// or was granted by a home that does not count (0: [`tess_fs_plock_held`]
+/// said so). `wait`: for a lock in the way to go; `took_ms`: since the try
+/// before ended; `limit_ms`: how long to go on without a home.
+///
+/// # Safety
+/// `t` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_plock_failed(
+    t: *mut tess_plock_tries,
+    err: i32,
+    wait: u8,
+    took_ms: u32,
+    limit_ms: u32,
+) -> u32 {
+    use tess_core::plock::{Heard, Next, Tries};
+    // SAFETY: caller contract.
+    let Some(t) = (unsafe { t.as_mut() }) else {
+        return TESS_PLOCK_GIVE_UP;
+    };
+    let h = match err {
+        0 => Heard::Granted,
+        crate::TESS_EBUSY => Heard::Busy,
+        crate::TESS_ERECOVERING => Heard::Refused,
+        // Behind the home's view, or the connection broke meanwhile.
+        crate::TESS_EAGAIN | crate::TESS_ETIMEDOUT => Heard::Lost,
+        _ => Heard::Failed,
+    };
+    let mut x = Tries {
+        lost: t.lost != 0,
+        silent_ms: t.silent_ms,
+    };
+    let next = x.failed(h, wait != 0, took_ms, limit_ms);
+    t.lost = u8::from(x.lost);
+    t.silent_ms = x.silent_ms;
+    match next {
+        Next::Again => TESS_PLOCK_AGAIN,
+        Next::Conflict => TESS_PLOCK_CONFLICT,
+        Next::Done | Next::GiveUp => TESS_PLOCK_GIVE_UP,
+    }
+}
+
+/// Whether a signal may end the tries for a POSIX lock of `kind`; `dying`: one
+/// that ends the process.
+///
+/// # Safety
+/// `t` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_plock_may_stop(
+    t: *const tess_plock_tries,
+    kind: u32,
+    dying: u8,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(t), Ok(kind)) = (unsafe { t.as_ref() }, u8::try_from(kind)) else {
+        return 1;
+    };
+    let t = tess_core::plock::Tries {
+        lost: t.lost != 0,
+        silent_ms: t.silent_ms,
+    };
+    u8::from(t.may_stop(kind, dying != 0))
+}
+
+/// A POSIX lock request of this mount was granted (or a lock cleared):
+/// keep it for reports to a new lock home (§11.9). `view`: what
+/// [`crate::svc::tess_node_plock`] put there. 0: a new home does not know of
+/// it, the request has to be made again ([`tess_plock_failed`]).
+///
+/// # Safety
+/// `f` must be live, `l` readable.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tess_fs_plock_held(
+    f: *mut tess_fs,
+    view: u64,
+    l: *const tess_plock,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(l)) = (unsafe { fs_mut(f) }, unsafe { l.as_ref() }) else {
+        return 1;
+    };
+    let Some(l) = l.lock() else { return 1 };
+    u8::from(f.plocks.answered(view, &l))
+}
+
+/// The caller stops asking for `l` with no answer that counts. 1: the home has
+/// to be told what this mount holds ([`tess_fs_plock_next_unsure`]).
+///
+/// # Safety
+/// `f` must be live, `l` and `t` readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_plock_gave_up(
+    f: *mut tess_fs,
+    l: *const tess_plock,
+    t: *const tess_plock_tries,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(l), Some(t)) = (unsafe { (fs_mut(f), l.as_ref(), t.as_ref()) }) else {
+        return 0;
+    };
+    let Some(l) = l.lock() else { return 0 };
+    u8::from(f.plocks.gave_up(&l, t.lost != 0))
+}
+
+/// The next inode and lock owner whose locks the home has to be told of, after
+/// `*ino`, `*owner` unless `first`. 0: there is none.
+///
+/// # Safety
+/// `f` must be live, `ino` and `owner` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_plock_next_unsure(
+    f: *mut tess_fs,
+    first: u8,
+    ino: *mut u64,
+    owner: *mut u64,
+) -> u8 {
+    // SAFETY: caller contract.
+    let (Some(f), Some(ino), Some(owner)) = (unsafe { (fs(f), ino.as_mut(), owner.as_mut()) })
+    else {
+        return 0;
+    };
+    let after = (first == 0).then_some((*ino, *owner));
+    let Some(k) = f.plocks.next_unsure(after) else {
+        return 0;
+    };
+    (*ino, *owner) = k;
+    1
+}
+
+/// The request that tells the home of a lock `owner` has or has not on `ino`.
+/// 0: it knows of all.
+///
+/// # Safety
+/// `f` must be live, `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_plock_to_settle(
     f: *mut tess_fs,
     ino: u64,
     owner: u64,
-    pid: u32,
-    start: u64,
-    end: u64,
-    kind: u32,
-) {
+    out: *mut tess_plock,
+) -> u8 {
     // SAFETY: caller contract.
-    let Some(f) = (unsafe { fs_mut(f) }) else {
-        return;
+    let Some(f) = (unsafe { fs(f) }) else {
+        return 0;
     };
-    let Ok(kind) = u8::try_from(kind) else {
-        return;
+    let Some(l) = f.plocks.to_settle(ino, owner) else {
+        return 0;
     };
-    if start <= end && kind <= tess_proto::msg::plock::WRITE {
-        f.plocks.apply(
-            0,
-            &tess_proto::msg::Plock {
-                ino,
-                owner,
-                pid,
-                start,
-                end,
-                kind,
-            },
-        );
+    // SAFETY: caller contract.
+    unsafe {
+        out.write(tess_plock {
+            ino: l.ino,
+            owner: l.owner,
+            start: l.start,
+            end: l.end,
+            pid: l.pid,
+            kind: u32::from(l.kind),
+        });
     }
+    1
 }
 
 /// Answer a `TokReport` for a file system not mounted here (nothing held).
@@ -6398,6 +6677,7 @@ pub unsafe extern "C" fn tess_fs_withdraw(f: *mut tess_fs) {
     if let Some(x) = f.fs.as_mut() {
         x.withdraw();
     }
+    f.plocks.withdraw();
     // SAFETY: caller holds `tess_tok_all_lock`.
     let _ = unsafe { f.tok_mut() }.take_all();
 }
@@ -6537,23 +6817,34 @@ pub unsafe extern "C" fn tess_fs_tok_cached(f: *const tess_fs) -> u32 {
 }
 
 /// Record user inodes recently evicted by Linux VFS as preferred token reclaim
-/// candidates (§9.5). Needs `tess_tok_all_lock`.
+/// candidates (§9.5). `cached`: 1 for those of which an inode with pages is
+/// cached, looked up under the lock. Needs `tess_tok_all_lock`.
 ///
 /// # Safety
-/// `f` must be live; `inos` readable for `n` entries.
+/// `f` must be live; `inos` and `cached` readable for `n` entries.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_tok_note_evicted(f: *mut tess_fs, inos: *const u64, n: u32) {
+pub unsafe extern "C" fn tess_fs_tok_note_evicted(
+    f: *mut tess_fs,
+    inos: *const u64,
+    cached: *const u8,
+    n: u32,
+) {
     // SAFETY: caller contract.
     let Some(tok) = (unsafe { tok_mut_raw(f) }) else {
         return;
     };
-    if inos.is_null() || n == 0 {
+    if inos.is_null() || cached.is_null() || n == 0 {
         return;
     }
-    // SAFETY: caller guarantees `inos` has `n` valid `u64` entries.
-    let slice = unsafe { core::slice::from_raw_parts(inos, n as usize) };
-    for &ino in slice {
-        tok.note_evicted_inode(ino);
+    // SAFETY: caller contract.
+    let (inos, cached) = unsafe {
+        (
+            core::slice::from_raw_parts(inos, n as usize),
+            core::slice::from_raw_parts(cached, n as usize),
+        )
+    };
+    for (&ino, &cached) in inos.iter().zip(cached) {
+        tok.note_evicted_inode(ino, cached != 0);
     }
 }
 
@@ -8751,7 +9042,8 @@ pub unsafe extern "C" fn tess_fs_is_unlinked_ino(
     })
 }
 
-/// Unique non-zero peer node ids owning log slots of `f` (up to `cap`).
+/// The other nodes that own a log slot of `f`, each once: how many there are;
+/// the first `cap` of them in `out`.
 ///
 /// # Safety
 /// `f` live; `out` writable for `cap` `u32`s when `cap > 0`.
@@ -8761,31 +9053,18 @@ pub unsafe extern "C" fn tess_fs_peer_nodes(f: *const tess_fs, out: *mut u32, ca
     let Some(f) = (unsafe { fs_ref(f) }) else {
         return 0;
     };
-    if out.is_null() || cap == 0 {
-        return 0;
-    }
-    let me = f.prep.local;
+    let slots = &f.prep.slot_nodes;
     let mut cnt = 0u32;
-    for &nid in &f.prep.slot_nodes {
-        if nid == 0 || nid == me {
+    for (i, &nid) in slots.iter().enumerate() {
+        let seen = slots.iter().take(i).any(|n| *n == nid);
+        if nid == 0 || nid == f.prep.local || seen {
             continue;
         }
-        let mut dup = false;
-        for i in 0..cnt {
-            // SAFETY: `i < cnt <= cap`.
-            if unsafe { *out.add(i as usize) } == nid {
-                dup = true;
-                break;
-            }
-        }
-        if !dup {
+        if cnt < cap && !out.is_null() {
             // SAFETY: `cnt < cap`.
             unsafe { *out.add(cnt as usize) = nid };
-            cnt += 1;
-            if cnt == cap {
-                break;
-            }
         }
+        cnt += 1;
     }
     cnt
 }
@@ -9104,7 +9383,9 @@ pub struct tess_tok_bucket {
     inner: Box<tess_core::tok::LocalTokBucket>,
 }
 
-unsafe fn tb<'a>(b: *mut tess_tok_bucket) -> Option<&'a mut tess_core::tok::LocalTokBucket> {
+pub(crate) unsafe fn tb<'a>(
+    b: *mut tess_tok_bucket,
+) -> Option<&'a mut tess_core::tok::LocalTokBucket> {
     if b.is_null() {
         return None;
     }
@@ -11387,7 +11668,7 @@ mod ffi_aliasing_tests {
             data_end: Vec::new(),
             mkfs: None,
             tok: new_tok_ptr(),
-            plocks: tess_core::plock::PlockTable::new(),
+            plocks: tess_core::plock::HeldLocks::new(),
             lock_ctx: core::ptr::null(),
             held: Vec::new(),
             recovery: false,
@@ -11556,7 +11837,7 @@ mod ffi_aliasing_tests {
             data_end: Vec::new(),
             mkfs: None,
             tok: new_tok_ptr(),
-            plocks: tess_core::plock::PlockTable::new(),
+            plocks: tess_core::plock::HeldLocks::new(),
             lock_ctx: core::ptr::null(),
             held: Vec::new(),
             recovery: false,

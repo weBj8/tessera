@@ -1262,6 +1262,7 @@ fn remove_a_metadata_disk_while_mounted() {
                     to: m.to,
                     alt: tess_core::fs::cache::Alts::NONE,
                     len: 64 * 1024,
+                    spare: false,
                 });
             }
             c.op(0, |x| x.move_switch(*f, MoveSel::OffDisk(1), &mv))

@@ -18,7 +18,7 @@ name = "prod"
 id = "45ba75dd60d2e926d786d87f1214ccfb"
 epoch = 12
 view_epoch = 12
-level = 16
+level = 17
 
 [[node]]
 id = 1
@@ -27,7 +27,7 @@ data = "10.0.0.1:1191"
 quorum = true
 manager = true
 version = "1.8.5"
-level = 16
+level = 17
 pubkey = "…"
 
 [[nsd]]
@@ -75,7 +75,8 @@ peer_timeout_ms = 5000
 | `quorum` | `--quorum` | A voting member of the configuration store. Use 3 or 5 quorum nodes |
 | `manager` | `--manager`, `tess node set --manager/--no-manager` | Candidate for file system manager failover and distributed token manager partitions (§9.7, feature level 10; independent of `quorum`, enabled on the initial node of `tess cluster create`) |
 | `down` | the store's leader | Declared failed (§14.3); left out of the membership until it rejoins |
-| `incarnation` | the store's leader | Bumped every time the node rejoins after `down` |
+| `incarnation` | the node's `tesserad` | Raised when the node's module was started anew (reboot, `rmmod`) and when it rejoins after `down` (§14.3) |
+| `boot` | the node's `tesserad` | Boot id (first 16 hex digits) of the module this incarnation belongs to; zeros: no module had it yet (feature level 17, §14.3) |
 | `admin_port` | (tests) | `tesserad` admin port when it isn't 1192; the admin address is the primary data IP with this port |
 | `version`, `level` | the node's `tesserad` | Build version and feature level it reported when it last started |
 | `mounted` | the node's `tesserad` | File systems currently mounted read-write on this node (used for policy coordinator selection, §17.3) |

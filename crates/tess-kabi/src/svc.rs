@@ -38,14 +38,16 @@ pub unsafe extern "C" fn tess_node_n_nsds(n: *mut tess_node) -> u32 {
     unsafe { node(n) }.map_or(0, |n| n.svc.served().nsds.len() as u32)
 }
 
-/// Device path of served disk `i` into `buf`; returns the length.
+/// Served disk `i`: its id into `id_out`, its device path into `buf`; returns
+/// the length of the path.
 ///
 /// # Safety
-/// `n` must be live; `buf` writable for `cap` bytes.
+/// `n` must be live; `id_out` writable for 16 bytes, `buf` for `cap`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_node_nsd_path(
+pub unsafe extern "C" fn tess_node_nsd(
     n: *mut tess_node,
     i: u32,
+    id_out: *mut u8,
     buf: *mut u8,
     cap: usize,
 ) -> i32 {
@@ -57,38 +59,33 @@ pub unsafe extern "C" fn tess_node_nsd_path(
         return TESS_EINVAL;
     };
     let p = &d.dev.0;
-    if p.len() > cap || buf.is_null() {
+    if p.len() > cap || buf.is_null() || id_out.is_null() {
         return TESS_EINVAL;
     }
-    // SAFETY: `buf` is writable for `cap >= p.len()` bytes.
-    unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), buf, p.len()) };
+    // SAFETY: `buf` is writable for `cap >= p.len()` bytes, `id_out` for 16.
+    unsafe {
+        core::ptr::copy_nonoverlapping(d.nsd_id.as_ptr(), id_out, 16);
+        core::ptr::copy_nonoverlapping(p.as_ptr(), buf, p.len());
+    }
     p.len() as i32
 }
 
-/// Check the two label copies read from served disk `i` (§6.1): it must
-/// carry the label of the NSD configured there.
+/// Check the two label copies read from a device (§6.1): 0 if it carries the
+/// label of NSD `nsd_id`.
 ///
 /// # Safety
-/// `n` must be live; `a`, `b` readable for `LABEL_SIZE` bytes.
+/// `nsd_id` readable for 16 bytes, `a` and `b` for `TESS_LABEL_SIZE`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_node_nsd_label_ok(
-    n: *mut tess_node,
-    i: u32,
-    a: *const u8,
-    b: *const u8,
-) -> i32 {
+pub unsafe extern "C" fn tess_nsd_label_ok(nsd_id: *const u8, a: *const u8, b: *const u8) -> i32 {
     // SAFETY: caller contract.
-    let Some(n) = (unsafe { node(n) }) else {
-        return TESS_EINVAL;
-    };
-    let Some(d) = n.svc.served().nsds.get(i as usize) else {
+    let Some(id) = (unsafe { id16(nsd_id) }) else {
         return TESS_EINVAL;
     };
     let len = tess_format::label::LABEL_SIZE;
     // SAFETY: caller contract.
     let (a, b) = unsafe { (slice(a, len), slice(b, len)) };
     match tess_format::label::NsdLabel::choose(a, b) {
-        Ok((l, _)) if l.nsd_id == d.nsd_id => 0,
+        Ok((l, _)) if l.nsd_id == id => 0,
         Ok(_) => -22,
         Err(_) => -117,
     }
@@ -435,15 +432,15 @@ pub unsafe extern "C" fn tess_node_tok_extras(
 }
 
 /// Set (`op` 0) or test (`op` 1) a POSIX lock of `fs_id` at its lock home
-/// (§11.9): bytes `start..=end` of `ino`, `kind` 0 unlock, 1 read,
-/// 2 write, for lock owner `owner` (unique on this node) of process `pid`.
+/// (§11.9).
 /// Completes with `TESS_ACT_NSD_DONE` for `cookie`: status `-EBUSY` when
 /// a set conflicts; `data` the conflict (`TESS_PLOCK_CONFLICT_LEN` bytes:
 /// node, kind, pid as u32, 4 zero bytes, start, end as u64), `size` 1 if
-/// there is one.
+/// there is one. `view` gets the view the request goes out in, for
+/// [`crate::fs::tess_fs_plock_held`].
 ///
 /// # Safety
-/// `n` live, `fs_id` 16 readable bytes.
+/// `n` live, `fs_id` 16 readable bytes, `l` readable, `view` writable.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tess_node_plock(
@@ -451,34 +448,27 @@ pub unsafe extern "C" fn tess_node_plock(
     cookie: u64,
     fs_id: *const u8,
     op: u32,
-    ino: u64,
-    owner: u64,
-    pid: u32,
-    start: u64,
-    end: u64,
-    kind: u32,
+    l: *const crate::fs::tess_plock,
+    view: *mut u64,
 ) -> i32 {
     // SAFETY: caller contract.
     let (Some(n), Some(fs)) = (unsafe { node(n) }, unsafe { id16(fs_id) }) else {
         return TESS_EINVAL;
     };
+    if view.is_null() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    unsafe { *view = n.svc.node().epoch() };
     if !n.prepared.iter().any(|p| p.fs_id == fs) {
         return TESS_EINVAL;
     }
-    let (Ok(op), Ok(kind)) = (u8::try_from(op), u8::try_from(kind)) else {
+    // SAFETY: caller contract.
+    let lock = unsafe { l.as_ref() }.and_then(crate::fs::tess_plock::lock);
+    let (Ok(op), Some(lock)) = (u8::try_from(op), lock) else {
         return TESS_EINVAL;
     };
-    let req = tess_proto::msg::PlockReq {
-        op,
-        lock: tess_proto::msg::Plock {
-            ino,
-            owner,
-            pid,
-            start,
-            end,
-            kind,
-        },
-    };
+    let req = tess_proto::msg::PlockReq { op, lock };
     if req.check().is_err() {
         return TESS_EINVAL;
     }
@@ -850,6 +840,7 @@ pub unsafe extern "C" fn tess_tok_shard_handle_fast(
     shard: *mut tess_tok_shard,
     op: u16,
     from: u32,
+    xid: u64,
     epoch: u64,
     body: *const u8,
     body_len: usize,
@@ -864,7 +855,7 @@ pub unsafe extern "C" fn tess_tok_shard_handle_fast(
     let s = unsafe { &mut (*shard).inner };
     // SAFETY: caller contract.
     let b = unsafe { slice(body, body_len) };
-    let (st, reply) = tess_core::svc::handle_tok_shard_fast(s, op, from, epoch, b);
+    let (st, reply) = tess_core::svc::handle_tok_shard_fast(s, op, from, xid, epoch, b);
     let (p, l, c) = vec_into_raw(reply);
     // SAFETY: pointers checked non-null.
     unsafe {
@@ -1527,7 +1518,8 @@ pub unsafe extern "C" fn tess_node_touch_conn(
     }
 }
 
-/// Export active fast-ready peer connections for RCU snapshot publication.
+/// Export active fast-ready peer connections for RCU snapshot publication, by
+/// ascending node id. Returns how many there are, also if not all fit.
 ///
 /// # Safety
 /// `n` held under `tm.lock`; `peers_out` writable for `max_peers` entries.
@@ -1555,47 +1547,24 @@ pub unsafe extern "C" fn tess_node_peer_snap(
     if peers_out.is_null() || max_peers == 0 {
         return snap.peers.len() as u32;
     }
-    let mut written = 0u32;
-    for p in snap.peers.iter().take(max_peers as usize) {
+    for (i, p) in snap.peers.iter().take(max_peers as usize).enumerate() {
         let mut aux = [0u64; 16];
         let mut n_aux = 0u32;
         for (dst, &cid) in aux.iter_mut().zip(p.aux.iter()) {
             *dst = cid;
             n_aux += 1;
         }
-        // SAFETY: `written < max_peers`.
+        // SAFETY: `i < max_peers`.
         unsafe {
-            *peers_out.add(written as usize) = tess_peer_snap {
+            *peers_out.add(i) = tess_peer_snap {
                 node: p.node,
                 n_aux,
                 primary: p.primary,
                 aux,
             };
         }
-        written += 1;
     }
-    written
-}
-
-/// Export served NSD id `i` into `nsd_id_out` (16 bytes); returns 1 if valid.
-///
-/// # Safety
-/// `n` held under `tm.lock`; `nsd_id_out` writable for 16 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_node_nsd_id(n: *mut tess_node, i: u32, nsd_id_out: *mut u8) -> u8 {
-    // SAFETY: caller contract.
-    let Some(n) = (unsafe { node(n) }) else {
-        return 0;
-    };
-    if nsd_id_out.is_null() {
-        return 0;
-    }
-    let Some(d) = n.svc.served().nsds.get(i as usize) else {
-        return 0;
-    };
-    // SAFETY: checked non-null, 16 bytes.
-    unsafe { core::ptr::copy_nonoverlapping(d.nsd_id.as_ptr(), nsd_id_out, 16) };
-    1
+    snap.peers.len() as u32
 }
 
 /// Decode a verified `Svc::Nsd` request body outside `tm.lock`.

@@ -325,33 +325,23 @@ static int conn_enqueue_buf(struct tess_conn *c, u8 *data, size_t len,
 	return 0;
 }
 
-/* Look up locally served NSD index in RCU view snapshot. Returns -ENOENT if absent. */
-static int view_lookup_nsd(const u8 nsd_id[16], u64 req_epoch, u64 *view_epoch)
+/*
+ * Whether this node's view (its epoch goes to `*view_epoch`) takes requests
+ * of view `req_epoch`; checked again when the request runs.
+ */
+static bool view_takes(u64 req_epoch, u64 *view_epoch)
 {
 	struct tess_net_view *v;
-	u32 i;
-	int idx = -ENOENT;
+	bool ok = false;
 
 	rcu_read_lock();
 	v = rcu_dereference(tm.view);
-	if (!v) {
-		rcu_read_unlock();
-		return -EAGAIN;
-	}
-	if (view_epoch)
+	if (v) {
 		*view_epoch = v->epoch;
-	if (req_epoch < v->epoch) {
-		rcu_read_unlock();
-		return -EAGAIN;
-	}
-	for (i = 0; i < v->n_served; i++) {
-		if (!memcmp(v->served[i].nsd_id, nsd_id, 16)) {
-			idx = (int)v->served[i].idx;
-			break;
-		}
+		ok = req_epoch >= v->epoch;
 	}
 	rcu_read_unlock();
-	return idx;
+	return ok;
 }
 
 /* Send a fast-path reply frame sealed on `c->tx_cipher` (zero tm.lock). */
@@ -411,7 +401,7 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 	/* 2. Fast-path NSD request (Read/Write/Flush/Info). */
 	if (f->kind == 1 && f->service == 6) {
 		struct tess_fast_nsd_req nr;
-		int err, nsd_idx;
+		int err;
 
 		err = tess_nsd_decode_fast_req(f->op, f->body, f->body_len,
 					       (u32)f->bulk_len, &nr);
@@ -422,9 +412,7 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 				err = -EIO;
 		}
 		if (!err) {
-			nsd_idx = view_lookup_nsd(nr.nsd_id, f->mem_epoch,
-						  &v_epoch);
-			if (nsd_idx >= 0) {
+			if (view_takes(f->mem_epoch, &v_epoch)) {
 				u8 *data = f->bulk;
 				size_t dlen = f->bulk_len;
 				size_t dcap = f->bulk_cap;
@@ -433,17 +421,9 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 				tess_queue_serve_fast(f->src, f->xid, c->id,
 						      f->mem_epoch,
 						      nr.serve_op,
-						      (u32)nsd_idx, nr.off,
+						      nr.nsd_id, nr.off,
 						      nr.size, data, dlen,
 						      dcap);
-				goto free_frame;
-			}
-			if (nsd_idx == -ENOENT) {
-				tess_tcp_send_fast_nsd_reply(c->id, f->xid,
-							     v_epoch,
-							     nr.serve_op,
-							     -ENODEV, NULL, 0,
-							     0, 0);
 				goto free_frame;
 			}
 			/* StaleEpoch or no view yet: fall through to slow path. */
@@ -466,13 +446,8 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 			 * member as sender. */
 			if (v && f->mem_epoch == v->epoch &&
 			    (u64)atomic64_read(&tm.seen_epoch) <= v->epoch) {
-				bool member = f->src == v->local;
-				u32 i;
-
-				for (i = 0; !member && i < v->n_peers; i++)
-					if (v->peers[i].node == f->src)
-						member = true;
-				if (member) {
+				if (f->src == v->local ||
+				    tess_view_peer(v, f->src)) {
 					v_epoch = v->epoch;
 					epoch_ok = true;
 				}
@@ -491,10 +466,15 @@ static void conn_dispatch_fast(struct tess_conn *c, struct tess_fast_frame *f)
 
 				down_read(&tm.tok_ctl_sem);
 				mutex_lock(&tm.tok_lock[sid]);
-				if (tm.tok_shards[sid]) {
+				/* A token given back in a newer view since the
+				 * look above goes to nobody (§12.3): that was
+				 * done under tok_ctl_sem, its view seen before. */
+				if (tm.tok_shards[sid] &&
+				    (u64)atomic64_read(&tm.seen_epoch) <=
+					    v_epoch) {
 					st = tess_tok_shard_handle_fast(
 						tm.tok_shards[sid], f->op,
-						f->src, v_epoch, f->body,
+						f->src, f->xid, v_epoch, f->body,
 						f->body_len, &rbuf, &rlen,
 						&rcap);
 					handled = true;
@@ -675,15 +655,12 @@ static int conn_rx_bulk(struct tess_conn *c)
 							     bd.status, NULL, 0,
 							     0, 0);
 			} else {
-				int nsd_idx = view_lookup_nsd(bd.nsd_id,
-							      bd.mem_epoch,
-							      &v_epoch);
-				if (nsd_idx >= 0) {
+				if (view_takes(bd.mem_epoch, &v_epoch)) {
 					tess_queue_serve_fast(bd.from, bd.xid,
 							      c->id,
 							      bd.mem_epoch,
 							      TESS_SERVE_WRITE,
-							      (u32)nsd_idx,
+							      bd.nsd_id,
 							      bd.off, bd.size,
 							      srv_buf, blen,
 							      blen);
@@ -692,9 +669,7 @@ static int conn_rx_bulk(struct tess_conn *c)
 					tess_tcp_send_fast_nsd_reply(
 						c->id, bd.xid, v_epoch,
 						TESS_SERVE_WRITE,
-						nsd_idx == -ENOENT ? -ENODEV :
-								     -EAGAIN,
-						NULL, 0, 0, 0);
+						-EAGAIN, NULL, 0, 0, 0);
 				}
 			}
 		}

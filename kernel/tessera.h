@@ -48,8 +48,6 @@ extern struct tess_timing_policy tess_tp;
 #define TESS_CONN_BITS 6
 #define TESS_CONN_BUCKETS (1U << TESS_CONN_BITS)
 #define TESS_FAST_XID_BIT (1ULL << 62)
-#define TESS_NET_VIEW_MAX_PEERS 128
-#define TESS_NET_VIEW_MAX_NSDS 128
 
 struct tess_peer_entry {
 	u32 node;
@@ -59,21 +57,40 @@ struct tess_peer_entry {
 	atomic_t rr;
 };
 
-struct tess_served_entry {
+/* A disk served to peers. */
+struct tess_served {
+	struct file *file;	/* NULL: could not be opened */
+	char *path;
 	u8 nsd_id[16];
-	u32 idx;
 };
 
-/* RCU-published read-only cluster/NSD snapshot for the lockless data plane. */
+/* RCU-published read-only cluster snapshot for the lockless data plane. */
 struct tess_net_view {
 	struct rcu_head rcu;
 	u64 epoch;
 	u32 local;
 	u32 n_peers;
-	u32 n_served;
-	struct tess_peer_entry peers[TESS_NET_VIEW_MAX_PEERS];
-	struct tess_served_entry served[TESS_NET_VIEW_MAX_NSDS];
+	struct tess_peer_entry peers[];	/* by ascending node */
 };
+
+/* The entry of `node`, NULL if it is not connected. */
+static inline struct tess_peer_entry *tess_view_peer(struct tess_net_view *v,
+						     u32 node)
+{
+	u32 lo = 0, hi = v->n_peers;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (v->peers[mid].node == node)
+			return &v->peers[mid];
+		if (v->peers[mid].node < node)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
 
 #define TESS_MAX_LISTENERS 4
 
@@ -143,7 +160,7 @@ struct tess_module {
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
 	struct workqueue_struct *job_wq;	/* files a job moves at once */
 	struct rw_semaphore served_sem;	/* served, n_served */
-	struct file **served;		/* disks served to peers */
+	struct tess_served *served;	/* disks served to peers */
 	u32 n_served;
 	struct mutex mounts_lock;
 	struct list_head mounts;	/* struct tess_sb, under mounts_lock */
@@ -162,14 +179,12 @@ struct tess_module {
 	/* Active NSD server requests drained on member removal before
 	 * advancing fenced_epoch (§14.4). */
 	spinlock_t serve_lock;
-	struct list_head active_serves;
+	struct tess_serving *serving;	/* under serve_lock */
 	wait_queue_head_t serve_wq;
-	atomic64_t serve_gen;
 	/* Times this node was expelled: a write sent before is drained by
 	 * the servers' views, not settled (§13.5). */
 	atomic64_t expels;
 	atomic64_t fenced_epoch;
-	struct mutex fence_drain_lock;
 	/* RPC calls waited for, and those that failed (§21.1). */
 	atomic64_t rpc_calls, rpc_errors;
 	wait_queue_head_t lease_wq;
@@ -294,6 +309,7 @@ void tess_tcp_close_all(void);	/* caller holds tm.lock */
 /* Wait (bounded) for a valid disk lease; 0 or -EIO. */
 int tess_lease_wait(void);
 void tess_set_lease(u32 valid_ms, u64 epoch);
+void tess_view_seen(u64 epoch);
 void tess_lease_self_fence(u64 epoch, bool verified);
 bool tess_local_io_enter(void);
 void tess_local_io_exit(void);
@@ -313,10 +329,10 @@ void tess_call_fail_conn(u64 conn_id);
 void tess_queue_serve(const struct tess_action *a,
 		      struct tess_action_ctx *ctx);	/* under tm.lock */
 void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
-			   u32 op, u32 nsd_idx, u64 off, u64 size, u8 *data,
-			   size_t len, size_t cap);
-void tess_refused_free(void);
-void tess_fence_after_view(u64 epoch, const u32 *removed, u32 n_removed);
+			   u32 op, const u8 nsd_id[16], u64 off, u64 size,
+			   u8 *data, size_t len, size_t cap);
+void tess_fence_view(u64 epoch, bool removes);
+void tess_fence_drain(const u32 *removed, u32 n_removed);
 bool tess_view_is_member(u32 node);
 void tess_queue_revoke(const struct tess_action *a);	/* under tm.lock */
 void tess_queue_dirop(const struct tess_action *a);	/* under tm.lock */
@@ -484,6 +500,15 @@ struct tess_mount_counters {
 /* Bounce buffers a mount keeps (tess_buf_get). */
 #define TESS_BUF_POOL 16
 
+#define TESS_PLOCK_TURN_BITS 6
+
+/* The lock owners whose turn it is (kernel/vfs/flock.c). */
+struct tess_plock_turns {
+	spinlock_t lock;
+	struct list_head busy;
+	wait_queue_head_t wq;
+};
+
 struct tess_sb {
 	/* Free bytes at `free_at` (jiffies), for tess_write_space. */
 	atomic64_t free_est;
@@ -598,7 +623,15 @@ struct tess_sb {
 	atomic_t writes;
 	/* Detached by a newer mount while lazy-unmounted. */
 	bool retired;
+	/* The node goes on with the withdraw by itself (tess_leave). */
+	bool left;
 	struct delayed_work withdraw_work;
+	u64 expels;			/* tm.expels when mounted */
+	/* POSIX locks (§11.9): the owners with a request to the home under
+	 * way, hashed; and the work that tells the home what is held when it may
+	 * have it wrong. */
+	struct tess_plock_turns plock_turns[1 << TESS_PLOCK_TURN_BITS];
+	struct delayed_work plock_work;
 	bool errors_shutdown;		/* errors=shutdown */
 	bool read_first;		/* readReplicaPolicy=first (§12) */
 	/* The write cache (§8.6): an fsync logs at most this many bytes of a
@@ -1019,6 +1052,32 @@ static inline bool tess_is_snapdir_ino(u64 ino)
 static inline bool tess_is_snap_ino(u64 ino)
 {
 	return (ino >> TESS_SNAP_SHIFT) || tess_is_snapdir_ino(ino);
+}
+
+/* The mount's state for tess_core::mount (TESS_MOUNT_*). */
+static inline u32 tess_mount_state(struct tess_sb *s)
+{
+	return (READ_ONCE(s->mounted) ? TESS_MOUNT_UP : 0) |
+	       (READ_ONCE(s->stopping) ? TESS_MOUNT_STOPPING : 0) |
+	       (READ_ONCE(s->expelled) ? TESS_MOUNT_EXPELLED : 0) |
+	       (READ_ONCE(s->withdrawn) ? TESS_MOUNT_WITHDRAWN : 0) |
+	       (s->errors_shutdown ? TESS_MOUNT_ERRORS_SHUTDOWN : 0);
+}
+
+/* What an operation that takes its tokens in `mode` wants (TESS_WANT_*). */
+static inline u32 tess_want(u32 mode)
+{
+	return mode == TESS_MODE_XW ? TESS_WANT_CHANGE : TESS_WANT_READ;
+}
+
+/* 0 if the mount lets `want` (TESS_WANT_*) start, else the error it gets
+ * (§15.5). A mount in good order is not worth a call. */
+static inline int tess_mount_refuses(struct tess_sb *s, u32 want)
+{
+	if (likely(!READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
+		   (want != TESS_WANT_BACKGROUND || READ_ONCE(s->mounted))))
+		return 0;
+	return tess_mount_refusal(tess_mount_state(s), want);
 }
 
 static inline bool tess_range_ro_try_get(struct inode *inode)
@@ -1461,9 +1520,10 @@ int tess_flock(struct file *file, int cmd, struct file_lock *fl);
 void tess_check_errors(struct tess_sb *s);
 bool tess_withdrawn_unacked(struct tess_sb *s);
 int tess_posix_lock(struct file *file, int cmd, struct file_lock *fl);
-int tess_plock_call(const u8 fs_id[16], u32 op, u64 ino, u64 owner, u32 pid,
-		    u64 start, u64 end, u32 kind, u8 conflict[TESS_PLOCK_CONFLICT_LEN],
-		    bool *found);
+void tess_plock_work(struct work_struct *work);
+bool tess_plock_settle_all(struct tess_sb *s, u32 limit_ms);
+int tess_plock_call(const u8 fs_id[16], u32 op, const struct tess_plock *l,
+		    u8 conflict[TESS_PLOCK_CONFLICT_LEN], bool *found, u64 *view);
 /* Answer a revoke of a Flock token; called with the mount locked. */
 void tess_flock_revoke(struct tess_sb *s, const struct tess_revoke_req *q,
 		       u32 *kept, u64 *seq);
@@ -1486,10 +1546,13 @@ int tess_acl_create(struct inode *dir, umode_t *mode,
 int tess_acl_init(struct inode *inode, struct posix_acl *dflt,
 		  struct posix_acl *acl);
 void tess_forget_acls(struct tess_sb *s, u32 key_type, u64 id);
+/* A walk over the cached inodes of one number; set `ino` only. */
 struct tess_ino_walk {
 	u64 ino;
-	u32 seen[16];
-	int n;
+	bool started;
+	u32 gen;		/* the last one visited */
+	struct inode *best;	/* the next one, only while it is looked for */
+	u32 best_gen;
 };
 
 struct inode *tess_icached(struct tess_sb *s, u64 ino);
@@ -1592,6 +1655,7 @@ struct tess_rw {
 	size_t len;
 	bool write;
 	enum tess_wcls cls;
+	const struct tess_commit *commit;	/* a write of its group */
 	int err;		/* out */
 };
 struct tess_rwpiece;

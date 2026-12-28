@@ -26,6 +26,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use tess_core::join::{self, Claim, Owner, Step};
 use tess_proto::wire::{Bytes, Wire};
 use tess_raft::{
     Config as RaftConfig, EntryKind, ProposeError, Raft, Ready, Restored, Role, Snapshot,
@@ -43,6 +44,8 @@ const COMPACT_EVERY: u64 = 1000;
 const SLOW_WRITE: Duration = Duration::from_millis(500);
 /// Forwarded requests unanswered this long are failed with `Retry`.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Least time between two claims of an incarnation (§14.3).
+const CLAIM_RETRY: Duration = Duration::from_millis(500);
 
 pub struct Opts {
     pub state_dir: PathBuf,
@@ -68,8 +71,12 @@ pub enum Ev {
     Tick(Instant),
     Peer(Box<Envelope>),
     Api(Request, Sender<Response>),
-    /// The module was expelled for this incarnation: rejoin.
-    Expelled(u32),
+    /// Module `boot` needs an incarnation of its own; the node's is `inc`.
+    Claim {
+        claim: Claim,
+        inc: u32,
+        boot: u64,
+    },
     /// Local kernel module's per-peer transport liveness summary (§14.3).
     KernelHealthLocal {
         up: Vec<u32>,
@@ -101,9 +108,9 @@ struct ModState {
     me: u32,
     /// Disk lease end (§14.4); `None` = no lease.
     lease: Option<Instant>,
-    /// Expel the module for this incarnation (the node was declared
-    /// failed, §15.5).
-    expel: Option<u32>,
+    /// The incarnation this daemon claimed last and the module it is for:
+    /// below feature level 17 the configuration does not say.
+    claimed: Option<(u32, u64)>,
     /// Cluster key for the kernel transport (zero: none).
     key: [u8; 32],
     /// Local X25519 identity private key for pairwise transport sessions (§20.2).
@@ -115,6 +122,12 @@ struct ModState {
 }
 
 type Watch = Arc<(Mutex<ModState>, Condvar)>;
+
+struct ClaimSent {
+    /// What it gives if the store takes it: the incarnation, for this module.
+    gives: (u32, u64),
+    reply: Receiver<Response>,
+}
 
 struct Daemon {
     o: Opts,
@@ -151,9 +164,9 @@ struct Daemon {
     /// Last message from the current leader (lease renewal).
     leader_contact: Option<Instant>,
     lease: Option<Instant>,
-    /// The module was expelled for this incarnation.
-    expelled: Option<u32>,
-    last_rejoin: Option<Instant>,
+    /// The claim of an incarnation under way, and when it was made.
+    claim: Option<ClaimSent>,
+    last_claim: Option<Instant>,
     /// A down-proposal is in flight (one at a time).
     proposing_down: Option<Instant>,
     /// This incarnation (random) and the number of its last message.
@@ -265,7 +278,7 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
     let mut pushed_pubkeys: Vec<(u32, String)> = Vec::new();
     let mut pushed_doc_epoch = 0u64;
     loop {
-        let st = {
+        let mut st = {
             let (m, cv) = &*w;
             let g = match m.lock() {
                 Ok(g) => g,
@@ -278,18 +291,42 @@ fn module_loop(w: Watch, tx: Sender<Ev>) {
             g.clone()
         };
         let r = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let Some(cfg) = st.cfg.as_ref() else {
+            let Some(cfg) = st.cfg.as_mut() else {
                 return Ok(());
             };
             let module = crate::genl::Module::open()?;
-            if let Some(inc) = st.expel {
-                if expelled != Some(inc) {
-                    module.expel()?;
-                    eprintln!("tesserad: this node was declared failed: module expelled");
-                    expelled = Some(inc);
-                }
-                let _ = tx.send(Ev::Expelled(inc));
+            let m = module.status()?;
+            let boot = tess_proto::ctl::boot_tag(&m.boot_id);
+            let Some((inc, down)) = cfg.node(st.me).map(|n| (n.incarnation, n.down)) else {
                 return Ok(());
+            };
+            let mut step = join_step(cfg, st.me, &m, st.claimed, expelled)?;
+            if step == Step::Expel {
+                module.expel()?;
+                if down {
+                    eprintln!("tesserad: this node was declared failed: module expelled");
+                } else {
+                    eprintln!(
+                        "tesserad: incarnation {inc} of this node belongs to another module: module expelled"
+                    );
+                }
+                expelled = Some(inc);
+                step = join_step(cfg, st.me, &m, st.claimed, expelled)?;
+            }
+            match step {
+                Step::Push => {}
+                Step::Claim(claim) => {
+                    let _ = tx.send(Ev::Claim { claim, inc, boot });
+                    // One in a view under this incarnation goes on meanwhile.
+                    if claim != Claim::Record {
+                        return Ok(());
+                    }
+                }
+                Step::Wait | Step::Expel => return Ok(()),
+            }
+            // The module checks that the view means it (§14.3).
+            if let Some(n) = cfg.nodes.iter_mut().find(|n| n.id == st.me) {
+                n.boot = format!("{boot:016x}");
             }
             push_module(
                 &module,
@@ -609,6 +646,15 @@ fn find_or_submit_job(
     }) {
         return Ok(j.id);
     }
+    submit_job(client, fs, kind, arg)
+}
+
+fn submit_job(
+    client: &crate::api::Client,
+    fs: &str,
+    kind: u8,
+    arg: u32,
+) -> Result<u64, Box<dyn std::error::Error>> {
     match client.job(JobCmd::Submit {
         fs: Bytes(fs.as_bytes().to_vec()),
         kind,
@@ -752,41 +798,7 @@ fn step_admin_op(
             );
         }
         (AdminOpKind::NsdStart, AdminOpStage::Recovering) => {
-            let (_, updated) = client.update(|c| {
-                let d = c
-                    .nsds
-                    .iter_mut()
-                    .find(|d| d.name == op.target)
-                    .ok_or("no such NSD")?;
-                if d.state == NsdState::Down {
-                    d.state = NsdState::Recovering;
-                    d.down_reason = NsdDownReason::None;
-                }
-                let next_view = c.view_epoch() + 1;
-                if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
-                    && o.stage == AdminOpStage::Recovering
-                {
-                    o.stage = AdminOpStage::Repair;
-                    o.fs_cursor = 0;
-                    o.job_id = 0;
-                    o.wait_epoch = next_view;
-                }
-                Ok(())
-            })?;
-            // Fix wait_epoch to the committed view_epoch if it didn't bump (already Recovering).
-            let committed_ve = updated.view_epoch();
-            if updated
-                .ops
-                .iter()
-                .any(|o| o.id == op.id && o.wait_epoch > committed_ve)
-            {
-                let _ = client.update(|c| {
-                    if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id) {
-                        o.wait_epoch = committed_ve;
-                    }
-                    Ok(())
-                });
-            }
+            client.update(|c| Ok(c.op_nsd_recovering(op.id)?))?;
         }
         (AdminOpKind::NsdStart, AdminOpStage::Repair) => {
             if let Some(d) = cfg.nsds.iter().find(|d| d.name == op.target)
@@ -802,25 +814,7 @@ fn step_admin_op(
                 );
                 return Ok(());
             }
-            if op.wait_epoch > 0 {
-                let st = crate::genl::Module::open().and_then(|m| m.status())?;
-                if st.epoch < op.wait_epoch {
-                    return Ok(());
-                }
-            }
-            let targets: Vec<(String, u32)> = cfg
-                .filesystems
-                .iter()
-                .flat_map(|f| {
-                    f.disks.iter().enumerate().filter_map(|(i, d)| {
-                        let nsd = d.split(['@', ':']).next().unwrap_or(d);
-                        (nsd == op.target && !f.removed.contains(&(i as u32 + 1)))
-                            .then(|| (f.name.clone(), i as u32 + 1))
-                    })
-                })
-                .collect();
-            let cur = op.fs_cursor as usize;
-            if cur >= targets.len() {
+            let Some((fs, disk_idx)) = cfg.op_disk(op) else {
                 client.update(|c| {
                     if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
                         && o.stage == AdminOpStage::Repair
@@ -831,30 +825,46 @@ fn step_admin_op(
                     Ok(())
                 })?;
                 return Ok(());
-            }
-            let Some((fs_name, disk_idx)) = targets.get(cur) else {
-                return Ok(());
             };
+            let fs_name = &fs.name;
+            // The file system manager and the node that begins the repair have
+            // the view first, in which the disk takes every write (§12.7). The
+            // others need not: one that still skips the disk lists what it
+            // misses before the barrier is taken from it, and waits for the
+            // view after.
+            if op.job_id == 0 {
+                let st = crate::genl::Module::open().and_then(|m| m.status())?;
+                if op.wait_epoch > 0 {
+                    let id = crate::config::parse_hex16(&fs.id)?;
+                    if crate::config::repair_clear(&st, &id, op.wait_epoch) {
+                        client.update(|c| {
+                            c.op_nsd_clear(op.id);
+                            Ok(())
+                        })?;
+                    }
+                    return Ok(());
+                }
+                if st.epoch < cfg.view_epoch() {
+                    return Ok(());
+                }
+            }
             let full = cfg
                 .nsds
                 .iter()
                 .any(|x| x.name == op.target && x.full_repair);
-            let arg = *disk_idx | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
+            let arg = disk_idx | if full { tess_proto::ctl::REPAIR_ALL } else { 0 };
             if op.job_id == 0 {
-                // Brief margin after view_epoch so peers see Recovering before repair starts.
-                std::thread::sleep(Duration::from_millis(1200));
+                // A job of an earlier start passed inodes that missed writes
+                // since: every inode listed now is visited by a new one.
+                for id in cfg.repair_jobs(fs_name, disk_idx) {
+                    client.job(JobCmd::Cancel { id })?;
+                }
                 crate::genl::Module::open()?.disk_state(&tess_proto::ctl::DiskState {
                     fs_name: Bytes(fs_name.clone().into_bytes()),
-                    index: *disk_idx,
+                    index: disk_idx,
                     status: tess_proto::ctl::DISK_REPAIR_BEGIN,
                 })?;
-                let id = find_or_submit_job(
-                    client,
-                    cfg,
-                    fs_name,
-                    tess_proto::ctl::job_kind::REPAIR,
-                    arg,
-                )?;
+                let id = submit_job(client, fs_name, tess_proto::ctl::job_kind::REPAIR, arg)?;
                 client.update(|c| {
                     if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
                         && o.stage == AdminOpStage::Repair
@@ -868,21 +878,15 @@ fn step_admin_op(
                 match j.state {
                     JobState::Running | JobState::Paused => {}
                     JobState::Done => {
-                        let _ = crate::genl::Module::open().and_then(|m| {
-                            m.disk_state(&tess_proto::ctl::DiskState {
-                                fs_name: Bytes(fs_name.clone().into_bytes()),
-                                index: *disk_idx,
-                                status: tess_proto::ctl::DISK_REPAIR_END,
-                            })
-                        });
+                        // Not ended (an error, tried again): the disk stays
+                        // recovering.
+                        crate::genl::Module::open()?.disk_state(&tess_proto::ctl::DiskState {
+                            fs_name: Bytes(fs_name.clone().into_bytes()),
+                            index: disk_idx,
+                            status: tess_proto::ctl::DISK_REPAIR_END,
+                        })?;
                         client.update(|c| {
-                            if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
-                                && o.stage == AdminOpStage::Repair
-                                && o.fs_cursor == op.fs_cursor
-                            {
-                                o.fs_cursor += 1;
-                                o.job_id = 0;
-                            }
+                            c.op_nsd_next_fs(op.id, op.fs_cursor);
                             Ok(())
                         })?;
                     }
@@ -924,11 +928,11 @@ fn step_admin_op(
                     }
                 }
             } else {
+                // Its job is forgotten, however it went: another one.
                 client.update(|c| {
                     if let Some(o) = c.ops.iter_mut().find(|o| o.id == op.id)
                         && o.stage == AdminOpStage::Repair
                     {
-                        o.fs_cursor += 1;
                         o.job_id = 0;
                     }
                     Ok(())
@@ -1472,6 +1476,96 @@ fn run_policy_job(
     })
 }
 
+/// One message to the module on the way to a view.
+#[derive(Debug, PartialEq)]
+enum PushStep {
+    Nsds(tess_proto::ctl::ServeNsds),
+    /// A lease without time names the view that follows (§14.4).
+    Coming(tess_proto::ctl::Lease),
+    Prepare(Box<tess_proto::ctl::MountPrepare>),
+    View(Box<tess_proto::ctl::Membership>),
+}
+
+/// What brings a module at `at` (0: at no view) to `view`, in order. All of it
+/// is made before the first is sent: an error in the configuration must not
+/// leave the module between two views.
+fn view_steps(
+    cfg: &ClusterConfig,
+    me: u32,
+    at: u64,
+    view: tess_proto::ctl::Membership,
+) -> Result<Vec<PushStep>, crate::config::ConfigError> {
+    // Opening the disks to serve may take long and changes no disk state: the
+    // module still works in the old view meanwhile.
+    let mut steps = vec![PushStep::Nsds(cfg.served_nsds(me)?)];
+    // The disk states come with the mount requests and count at once, while
+    // the node's messages still name the old view: no I/O by them before the
+    // peers can tell.
+    if at != 0 && view.epoch > at {
+        steps.push(PushStep::Coming(tess_proto::ctl::Lease {
+            valid_ms: 0,
+            lease_ms: u32::try_from(cfg.params.lease_ms).unwrap_or(u32::MAX),
+            epoch: view.epoch,
+        }));
+    }
+    // Mount requests before the view: they carry no epoch, so the module's
+    // epoch only advances once everything of this configuration is in.
+    for f in &cfg.filesystems {
+        // A node without a slot of it (a node added after it was
+        // made, §14.1) joins the cluster all the same.
+        if cfg.slot_of(f, me).is_none() {
+            continue;
+        }
+        steps.push(PushStep::Prepare(Box::new(cfg.mount_prepare(f, me)?)));
+    }
+    steps.push(PushStep::View(Box::new(view)));
+    Ok(steps)
+}
+
+/// What comes next on the module's way into the configured view (§14.3).
+/// `claimed`: the incarnation this daemon claimed last and the module it is
+/// for; `expelled`: the one the module was expelled for.
+fn join_step(
+    cfg: &ClusterConfig,
+    me: u32,
+    m: &tess_proto::ctl::NodeStatus,
+    claimed: Option<(u32, u64)>,
+    expelled: Option<u32>,
+) -> Result<Step, String> {
+    let Some(n) = cfg.node(me) else {
+        return Ok(Step::Wait);
+    };
+    // A build that cannot run at the committed level stays out (§18.4).
+    let level = cfg.cluster.level;
+    if !(tess_proto::MIN_FEATURE_LEVEL..=tess_proto::FEATURE_LEVEL).contains(&level) {
+        return Err(format!(
+            "the cluster runs at feature level {level}, this build supports {}..={}: not joining",
+            tess_proto::MIN_FEATURE_LEVEL,
+            tess_proto::FEATURE_LEVEL
+        ));
+    }
+    let ours = m.epoch == 0 || m.local == me && cfg.cluster_id().is_ok_and(|c| c == m.cluster_id);
+    if !ours && !n.down {
+        // [`push_module`] says why it cannot join.
+        return Ok(Step::Push);
+    }
+    let mut e = n.join_entry();
+    let records = level >= crate::config::BOOT_LEVEL;
+    if !records {
+        e.owner = match claimed {
+            Some((inc, boot)) if inc == e.inc => Owner::Module(boot),
+            _ => Owner::Unknown,
+        };
+    }
+    let module = join::Module {
+        boot: tess_proto::ctl::boot_tag(&m.boot_id),
+        // The epochs of another cluster say nothing here.
+        epoch: if ours { m.epoch } else { 1 },
+        expelled,
+    };
+    Ok(join::step(&e, &module, cfg.view_epoch(), records))
+}
+
 /// Push the view if the module's differs from the configuration, or push
 /// updated `MOUNT_PREPARE` settings when only the document epoch advanced.
 #[allow(clippy::too_many_arguments)]
@@ -1490,16 +1584,6 @@ fn push_module(
     if cfg.nodes.iter().all(|n| n.id != me || n.down) {
         return Ok(());
     }
-    // A build that cannot run at the committed level stays out (§18.4).
-    if !(tess_proto::MIN_FEATURE_LEVEL..=tess_proto::FEATURE_LEVEL).contains(&cfg.cluster.level) {
-        return Err(format!(
-            "the cluster runs at feature level {}, this build supports {}..={}: not joining",
-            cfg.cluster.level,
-            tess_proto::MIN_FEATURE_LEVEL,
-            tess_proto::FEATURE_LEVEL
-        )
-        .into());
-    }
     let view_epoch = cfg.view_epoch();
     let cur_pubkeys: Vec<(u32, String)> = cfg
         .nodes
@@ -1513,17 +1597,6 @@ fn push_module(
         || node_privkey != *pushed_node_key
         || cur_pubkeys != *pushed_pubkeys
     {
-        // Mount requests first: they carry no epoch, so the module's epoch
-        // only advances once everything of this configuration is in.
-        module.set_nsds(&cfg.served_nsds(me)?)?;
-        for f in &cfg.filesystems {
-            // A node without a slot of it (a node added after it was
-            // made, §14.1) joins the cluster all the same.
-            if cfg.slot_of(f, me).is_none() {
-                continue;
-            }
-            module.mount_prepare(&cfg.mount_prepare(f, me)?)?;
-        }
         let mut view = cfg.membership_with_key(me, node_privkey)?;
         view.auth_key = key;
         if st.epoch != 0 && (st.cluster_id != view.cluster_id || st.local != me) {
@@ -1537,7 +1610,14 @@ fn push_module(
             )
             .into());
         }
-        module.set_membership(&view)?;
+        for step in view_steps(cfg, me, st.epoch, view)? {
+            match step {
+                PushStep::Nsds(n) => module.set_nsds(&n)?,
+                PushStep::Coming(l) => module.set_lease(&l)?,
+                PushStep::Prepare(p) => module.mount_prepare(&p)?,
+                PushStep::View(v) => module.set_membership(&v)?,
+            }
+        }
         *pushed_key = key;
         *pushed_node_key = node_privkey;
         *pushed_pubkeys = cur_pubkeys;
@@ -1666,8 +1746,8 @@ impl Daemon {
             was_leader: false,
             leader_contact: None,
             lease: None,
-            expelled: None,
-            last_rejoin: None,
+            claim: None,
+            last_claim: None,
             proposing_down: None,
             boot: random_u64(),
             sent: 0,
@@ -1752,12 +1832,7 @@ impl Daemon {
 
     fn handle(&mut self, ev: Ev) -> io::Result<()> {
         match ev {
-            Ev::Expelled(inc) => {
-                if self.expelled != Some(inc) {
-                    self.expelled = Some(inc);
-                }
-                self.maybe_rejoin()?;
-            }
+            Ev::Claim { claim, inc, boot } => self.claim_incarnation(claim, inc, boot)?,
             Ev::Tick(due) => {
                 if let Some(r) = self.raft.as_mut() {
                     // A tick that waited behind a slow write is late: the
@@ -1771,6 +1846,7 @@ impl Daemon {
                 }
                 self.check_key();
                 self.liveness()?;
+                self.claim_answered();
                 self.maybe_rejoin()?;
                 self.maybe_publish_pubkey()?;
                 let now = Instant::now();
@@ -2052,17 +2128,20 @@ impl Daemon {
                 self.propose(cmd, reply)?;
             }
             Request::Job(j) => {
-                if let JobCmd::Pubkey { node, ref pubkey } = j {
-                    let sender = match &reply {
-                        Reply::Remote { to, .. } => *to,
-                        Reply::Local(_) | Reply::None => self.me(),
-                    };
-                    if let Err(msg) =
+                let sender = match &reply {
+                    Reply::Remote { to, .. } => *to,
+                    Reply::Local(_) | Reply::None => self.me(),
+                };
+                if matches!(j, JobCmd::Join { node, .. } if node != sender) {
+                    self.reply(reply, Response::Error(text("a node joins only itself")));
+                    return Ok(());
+                }
+                if let JobCmd::Pubkey { node, ref pubkey } = j
+                    && let Err(msg) =
                         authorize_pubkey_cmd(sender, node, &pubkey.0, self.cfg.as_ref())
-                    {
-                        self.reply(reply, Response::Error(text(msg)));
-                        return Ok(());
-                    }
+                {
+                    self.reply(reply, Response::Error(text(msg)));
+                    return Ok(());
                 }
                 self.propose(ConfigCmd::Job(j), reply)?;
             }
@@ -2437,6 +2516,23 @@ impl Daemon {
                 (Response::JobOk { id }, true)
             }
             JobCmd::Pubkey { node, pubkey } => (apply_pubkey_tofu(c, node, &pubkey.0), true),
+            JobCmd::Join {
+                node,
+                inc,
+                boot,
+                claim,
+            } => {
+                let epoch = c.cluster.epoch;
+                let ours =
+                    Claim::from_code(claim).is_some_and(|k| c.apply_join(node, k, inc, boot));
+                let mutated = c.cluster.epoch != epoch;
+                let resp = if ours {
+                    Response::JobOk { id: 0 }
+                } else {
+                    Response::Conflict
+                };
+                (resp, mutated)
+            }
         }
     }
 
@@ -2469,27 +2565,15 @@ impl Daemon {
         {
             eprintln!("tesserad: export to {}: {e}", p.display());
         }
-        let down = c
-            .nodes
-            .iter()
-            .find(|n| n.id == me)
-            .filter(|n| n.down)
-            .map(|n| n.incarnation);
+        let down = c.node(me).is_some_and(|n| n.down);
         let cfg = c.clone();
-        if down.is_none() {
-            self.expelled = None;
-        }
         self.publish(|st| {
             st.cfg = Some(cfg);
             st.me = me;
-            st.expel = down;
-            if down.is_some() {
+            if down {
                 st.lease = None;
             }
         });
-        if down.is_some() && !self.o.module {
-            self.expelled = down;
-        }
     }
 
     fn publish(&self, f: impl FnOnce(&mut ModState)) {
@@ -2664,46 +2748,83 @@ impl Daemon {
         self.propose(cmd, Reply::None)
     }
 
-    /// The module of a node declared failed was expelled: ask to rejoin
-    /// as a new incarnation.
+    /// Without a module there is nothing to expel: a node declared failed
+    /// rejoins by itself.
     fn maybe_rejoin(&mut self) -> io::Result<()> {
         let me = self.me();
-        let Some(c) = self.cfg.clone() else {
-            return Ok(());
-        };
-        let Some(n) = c.nodes.iter().find(|n| n.id == me) else {
-            return Ok(());
-        };
-        if !n.down || self.expelled != Some(n.incarnation) {
-            return Ok(());
+        let down = self.cfg.as_ref().and_then(|c| c.node(me));
+        match down.filter(|n| n.down && !self.o.module) {
+            Some(n) => self.claim_incarnation(Claim::Expelled, n.incarnation, 0),
+            None => Ok(()),
         }
+    }
+
+    /// Claim an incarnation of this node for module `boot` (§14.3); `inc` is
+    /// the node's now. One claim at a time: [`Daemon::claim_answered`].
+    fn claim_incarnation(&mut self, claim: Claim, inc: u32, boot: u64) -> io::Result<()> {
+        self.claim_answered();
         let now = Instant::now();
-        if self
-            .last_rejoin
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+        if self.claim.is_some()
+            || self
+                .last_claim
+                .is_some_and(|t| now.duration_since(t) < CLAIM_RETRY)
         {
             return Ok(());
         }
-        self.last_rejoin = Some(now);
+        let me = self.me();
+        let Some(c) = self.cfg.as_ref() else {
+            return Ok(());
+        };
+        let mut next = c.clone();
+        let Some(gives) = next.claim_incarnation(me, claim, inc, boot) else {
+            return Ok(());
+        };
+        let req = if c.cluster.level >= crate::config::BOOT_LEVEL {
+            Request::Job(JobCmd::Join {
+                node: me,
+                inc,
+                boot,
+                claim: claim.code(),
+            })
+        } else {
+            Request::Update {
+                base_epoch: c.cluster.epoch,
+                config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),
+            }
+        };
+        eprintln!("tesserad: joining as incarnation {gives} (module {boot:016x})");
+        self.last_claim = Some(now);
         self.self_wedged_at = None;
         let now_ms = self.mod_boot.elapsed().as_millis() as u64;
         self.mod_healthy_ms
             .store(now_ms.max(1), std::sync::atomic::Ordering::Release);
-        let mut next = c.clone();
-        if let Some(x) = next.nodes.iter_mut().find(|x| x.id == me) {
-            x.down = false;
-            x.incarnation = x.incarnation.wrapping_add(1);
-        }
-        eprintln!(
-            "tesserad: rejoining as incarnation {}",
-            n.incarnation.wrapping_add(1)
-        );
-        let req = Request::Update {
-            base_epoch: c.cluster.epoch,
-            config: Bytes(next.to_toml().map_err(io::Error::other)?.into_bytes()),
-        };
-        let (tx, _rx) = channel();
+        let (tx, reply) = channel();
+        self.claim = Some(ClaimSent {
+            gives: (gives, boot),
+            reply,
+        });
         self.on_request(req, Reply::Local(tx))
+    }
+
+    /// Take the answer to the claim under way. Only its own claim tells this
+    /// daemon that an incarnation is its module's: below feature level 17 the
+    /// configuration does not name the module, and an incarnation raised by
+    /// this node may have been claimed for the module before.
+    fn claim_answered(&mut self) {
+        let Some(sent) = self.claim.as_ref() else {
+            return;
+        };
+        match sent.reply.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Ok(Response::Updated { .. }) => {
+                let gives = sent.gives;
+                self.claim = None;
+                self.publish(|st| st.claimed = Some(gives));
+            }
+            // Refused, or its fate is not known: the module loop asks again if
+            // the configuration does not name the module.
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.claim = None,
+        }
     }
 
     /// Publish this node's X25519 identity public key into the replicated
@@ -3102,6 +3223,180 @@ mod tests {
             .unwrap();
         }
         c
+    }
+
+    /// A module that has a view hears of the next one before the disk states
+    /// of it, and gets that view last; one that has none, or only new keys,
+    /// is not held up (§14.4).
+    #[test]
+    fn a_new_view_is_named_before_its_disk_states() {
+        let mut c = three();
+        c.add_nsd(crate::config::NsdConfig {
+            full_repair: false,
+            name: "d1".into(),
+            id: crate::config::hex(&[0x11; 16]),
+            server: "tessera-1".into(),
+            device: "/dev/vdb".into(),
+            fg: 1,
+            state: crate::config::NsdState::Up,
+            down_reason: crate::config::NsdDownReason::None,
+        })
+        .unwrap();
+        for (i, name) in ["fs0", "fs1"].into_iter().enumerate() {
+            c.filesystems.push(crate::config::FsConfig {
+                name: name.into(),
+                id: crate::config::hex(&[0x22 + i as u8; 16]),
+                log_slots: 4,
+                token_server: "tessera-1".into(),
+                disks: vec!["d1".into()],
+                ..crate::config::FsConfig::default()
+            });
+        }
+        let now = c.view_epoch();
+        let order = |at: u64| -> Vec<(&str, u64)> {
+            let view = c.membership_with_key(1, [0; 32]).unwrap();
+            view_steps(&c, 1, at, view)
+                .unwrap()
+                .iter()
+                .map(|s| match s {
+                    PushStep::Nsds(_) => ("nsds", 0),
+                    PushStep::Coming(l) => {
+                        assert_eq!(l.valid_ms, 0);
+                        ("coming", l.epoch)
+                    }
+                    PushStep::Prepare(_) => ("prepare", 0),
+                    PushStep::View(v) => ("view", v.epoch),
+                })
+                .collect()
+        };
+        let rest = [("prepare", 0), ("prepare", 0), ("view", now)];
+        assert!(now > 1);
+        assert_eq!(
+            order(now - 1),
+            [&[("nsds", 0), ("coming", now)][..], &rest].concat()
+        );
+        for at in [0, now] {
+            assert_eq!(order(at), [&[("nsds", 0)][..], &rest].concat());
+        }
+    }
+
+    /// The module loop and the configuration store together, at the feature
+    /// level that records owners and below: a module gets its view under an
+    /// incarnation it claimed itself, restarts of the daemon change nothing.
+    #[test]
+    fn a_module_joins_under_an_incarnation_of_its_own() {
+        use tess_proto::ctl::{NodeStatus, boot_tag};
+        let status = |boot: u8, epoch: u64, c: &ClusterConfig| NodeStatus {
+            boot_id: [boot; 16],
+            epoch,
+            local: if epoch == 0 { 0 } else { 2 },
+            peers: Vec::new(),
+            cluster_id: if epoch == 0 {
+                [0; 16]
+            } else {
+                c.cluster_id().unwrap()
+            },
+            ts: Vec::new(),
+            svc_heartbeat: 0,
+        };
+        for level in [16, crate::config::BOOT_LEVEL] {
+            let records = level == crate::config::BOOT_LEVEL;
+            let mut c = three();
+            c.cluster.level = level;
+            for n in &mut c.nodes {
+                n.boot.clear();
+            }
+            // Takes the claim to the store, as `Daemon::claim_incarnation`.
+            let take = |c: &mut ClusterConfig, claim, boot: u8| {
+                let inc = c.nodes[1].incarnation;
+                let boot = boot_tag(&[boot; 16]);
+                let before = c.view_epoch();
+                if records {
+                    assert!(c.apply_join(2, claim, inc, boot));
+                } else {
+                    let mut next = c.clone();
+                    next.claim_incarnation(2, claim, inc, boot).unwrap();
+                    let text = next.to_toml().unwrap();
+                    assert!(!text.contains("boot"), "an older build refuses it");
+                    let mut next = ClusterConfig::parse(&text).unwrap();
+                    next.advance_epochs(c, c.cluster.epoch + 1);
+                    *c = next;
+                }
+                assert_eq!(c.view_epoch(), before + 1, "everyone hears of it");
+                Some((c.nodes[1].incarnation, boot))
+            };
+            // A module that has a view when the new daemon starts keeps its
+            // incarnation.
+            let m = status(1, c.view_epoch(), &c);
+            let mut claimed = None;
+            if records {
+                let s = join_step(&c, 2, &m, None, None).unwrap();
+                assert_eq!(s, Step::Claim(Claim::Record));
+                claimed = take(&mut c, Claim::Record, 1);
+            }
+            assert_eq!(join_step(&c, 2, &m, claimed, None), Ok(Step::Push));
+            assert_eq!(join_step(&c, 2, &m, None, None), Ok(Step::Push));
+            assert_eq!(c.nodes[1].incarnation, 0);
+            // The module is reloaded.
+            let m = status(2, 0, &c);
+            for known in [None, claimed] {
+                let s = join_step(&c, 2, &m, known, None).unwrap();
+                assert_eq!(s, Step::Claim(Claim::Fresh));
+            }
+            claimed = take(&mut c, Claim::Fresh, 2);
+            assert_eq!(c.nodes[1].incarnation, 1);
+            assert_eq!(join_step(&c, 2, &m, claimed, None), Ok(Step::Push));
+            // Reloaded again before it got the view: the claim is not its.
+            let m = status(3, 0, &c);
+            let s = join_step(&c, 2, &m, claimed, None).unwrap();
+            assert_eq!(s, Step::Claim(Claim::Fresh));
+            claimed = take(&mut c, Claim::Fresh, 3);
+            // In the view, it is declared failed: expelled, then back.
+            let m = status(3, c.view_epoch(), &c);
+            c.mark_down(2);
+            c.cluster.epoch += 1;
+            c.cluster.view_epoch += 1;
+            assert_eq!(join_step(&c, 2, &m, claimed, Some(1)), Ok(Step::Expel));
+            let s = join_step(&c, 2, &m, claimed, Some(2)).unwrap();
+            assert_eq!(s, Step::Claim(Claim::Expelled));
+            claimed = take(&mut c, Claim::Expelled, 3);
+            assert_eq!((c.nodes[1].incarnation, c.nodes[1].down), (3, false));
+            assert_eq!(join_step(&c, 2, &m, claimed, Some(2)), Ok(Step::Push));
+            // The daemon restarts and has read an old configuration only, in
+            // which the node was failed: the running mounts are left alone.
+            let m = status(3, c.view_epoch(), &c);
+            let mut old = c.clone();
+            old.mark_down(2);
+            old.cluster.view_epoch -= 1;
+            assert_eq!(join_step(&old, 2, &m, None, None), Ok(Step::Wait));
+        }
+    }
+
+    /// Whoever is to be told of a restart is: the view changes, and it names
+    /// the module; a claim that comes too late changes nothing.
+    #[test]
+    fn a_claim_makes_a_view_that_names_the_module() {
+        let mut c = three();
+        let before = c.clone();
+        assert!(c.apply_join(3, Claim::Fresh, 0, 7));
+        assert!(before.view_changed(&c));
+        let v = c.membership(1).unwrap();
+        assert_eq!(
+            v.members
+                .iter()
+                .map(|m| (m.incarnation, m.boot))
+                .collect::<Vec<_>>(),
+            [(0, 0), (0, 0), (0, 7)],
+            "the first module of a new node takes its incarnation as it is"
+        );
+        assert!(c.apply_join(3, Claim::Fresh, 0, 8));
+        assert_eq!((c.nodes[2].incarnation, c.nodes[2].down), (1, false));
+        let after = c.clone();
+        assert!(!c.apply_join(3, Claim::Fresh, 0, 7));
+        assert!(!c.apply_join(9, Claim::Fresh, 0, 7));
+        assert!(c.apply_join(3, Claim::Fresh, 1, 8), "asked again");
+        assert_eq!(c, after);
+        assert_eq!(ClusterConfig::parse(&c.to_toml().unwrap()).unwrap(), c);
     }
 
     /// A holder reported for a missed revoke is declared failed once:

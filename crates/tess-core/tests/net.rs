@@ -36,6 +36,8 @@ struct Net {
     frozen: Vec<bool>,
     /// Cluster key of each node's views.
     keys: Vec<[u8; 32]>,
+    /// Two nodes that cannot connect to each other.
+    cut: Option<(usize, usize)>,
 }
 
 fn view(n: u32, epoch: u64, local: u32) -> Membership {
@@ -57,6 +59,7 @@ fn view_k(n: u32, epoch: u64, local: u32, auth_key: [u8; 32]) -> Membership {
                 tcp: Endpoint::v4([10, 0, 0, i as u8], 1191),
                 extra_tcp: Vec::new(),
                 incarnation: 0,
+                boot: 0,
                 pubkey: [0; 32],
             })
             .collect(),
@@ -79,6 +82,21 @@ impl Net {
             dead: vec![false; n],
             frozen: vec![false; n],
             keys: vec![[0; 32]; n],
+            cut: None,
+        }
+    }
+
+    /// Every connection of node index `i` breaks.
+    fn hang_up(&mut self, i: usize) {
+        let ends: Vec<_> = self.links.keys().filter(|k| k.0 == i).copied().collect();
+        for e in ends {
+            let Some(other) = self.links.remove(&e) else {
+                continue;
+            };
+            self.links.remove(&other);
+            for (n, conn) in [e, other] {
+                self.nodes[n].node_mut().on_closed(conn, self.now);
+            }
         }
     }
 
@@ -128,7 +146,7 @@ impl Net {
                     .iter()
                     .position(|x| *x == (endpoint.ipv4(), endpoint.port))
                     .unwrap();
-                if self.dead[j] {
+                if self.dead[j] || self.cut == Some((i.min(j), i.max(j))) {
                     self.nodes[i].node_mut().on_closed(conn, self.now);
                     return;
                 }
@@ -353,6 +371,102 @@ fn reconnects_after_peer_restart() {
     );
 }
 
+/// A view that names the boot ids: only the module it names is talked to, as
+/// the dialler (node 1), the one that answers (node 3) and with a cluster key.
+/// A view that names another module ends the connection to the old one.
+#[test]
+fn only_the_module_the_view_names_is_talked_to() {
+    for key in [[0; 32], [9; 32]] {
+        for restarted in [1u32, 3] {
+            let i = restarted as usize - 1;
+            let mut net = Net::new(3, 64);
+            net.keys = vec![key; 3];
+            net.install(3, 1);
+            net.advance(PING_INTERVAL_NS);
+            assert!(net.all_up());
+            let named = |epoch: u64, n: u32, inc: u32, boot: u8| {
+                let mut v = view_k(3, epoch, n, key);
+                for m in &mut v.members {
+                    m.boot = tess_proto::ctl::boot_tag(&[m.node as u8; 16]);
+                    if m.node == restarted {
+                        m.incarnation = inc;
+                        m.boot = tess_proto::ctl::boot_tag(&[boot; 16]);
+                    }
+                }
+                v
+            };
+            net.events.clear();
+            for n in 1..=3 {
+                let v = named(2, n, 0, restarted as u8);
+                net.nodes[n as usize - 1]
+                    .node_mut()
+                    .set_membership(v, net.now)
+                    .unwrap();
+            }
+            net.pump();
+            assert!(net.all_up());
+            assert!(
+                !net.events
+                    .iter()
+                    .any(|(_, e)| matches!(e, Event::PeerDown { .. })),
+                "the boot ids they have already"
+            );
+            // A new module, whose daemon says nothing of its boot id.
+            net.hang_up(i);
+            net.nodes[i] = Services::new(Node::new([0x33; 16]));
+            let mut v = named(2, restarted, 0, 0);
+            v.members[i].boot = 0;
+            net.nodes[i].node_mut().set_membership(v, net.now).unwrap();
+            for _ in 0..5 {
+                net.advance(PING_INTERVAL_NS);
+            }
+            let up = |net: &Net, a: u32, b: u32| {
+                let s = net.nodes[a as usize - 1].node().status();
+                s.peers
+                    .iter()
+                    .any(|p| p.node == b && p.state == PeerState::Up)
+            };
+            for n in (1..=3).filter(|n| *n != restarted) {
+                assert!(!up(&net, n, restarted), "{n} talks to it");
+                assert!(!up(&net, restarted, n), "it talks to {n}");
+            }
+            // It claims an incarnation, of which one peer hears late.
+            net.nodes[i]
+                .node_mut()
+                .set_membership(named(3, restarted, 1, 0x33), net.now)
+                .unwrap();
+            net.nodes[1]
+                .node_mut()
+                .set_membership(named(3, 2, 1, 0x33), net.now)
+                .unwrap();
+            for _ in 0..3 {
+                net.advance(PING_INTERVAL_NS);
+            }
+            let last = 4 - restarted;
+            assert!(up(&net, 2, restarted));
+            assert!(!up(&net, last, restarted));
+            net.nodes[last as usize - 1]
+                .node_mut()
+                .set_membership(named(3, last, 1, 0x33), net.now)
+                .unwrap();
+            for _ in 0..3 {
+                net.advance(PING_INTERVAL_NS);
+            }
+            assert!(net.all_up());
+            // Another module is named, under the same incarnation: the
+            // connection to this one is over.
+            net.nodes[1]
+                .node_mut()
+                .set_membership(named(4, 2, 1, 0x34), net.now)
+                .unwrap();
+            for _ in 0..3 {
+                net.advance(PING_INTERVAL_NS);
+            }
+            assert!(!up(&net, 2, restarted));
+        }
+    }
+}
+
 /// A node learns from its peers' frames that they are in a newer view
 /// (disk states changed): its writes that skip a down disk wait for it.
 #[test]
@@ -378,6 +492,25 @@ fn a_node_behind_the_view_knows_it() {
         .set_membership(view(3, 2, 2), net.now)
         .unwrap();
     assert!(!net.nodes[1].node().view_behind());
+}
+
+/// The daemon tells of a view before it installs the disk states of it: the
+/// node is behind until it has that view (§14.4).
+#[test]
+fn a_view_that_is_coming_is_a_newer_one() {
+    let mut n = Node::new([1; 16]);
+    assert!(!n.view_coming(1), "it has joined nothing yet");
+    assert!(!n.view_behind());
+    n.set_membership(view(3, 4, 1), 0).unwrap();
+    // Settings alone changed, or the daemon is behind.
+    assert!(!n.view_coming(4) && !n.view_coming(3));
+    assert!(!n.view_behind());
+    assert!(n.view_coming(6));
+    assert!(n.view_behind());
+    n.set_membership(view(3, 5, 1), 0).unwrap();
+    assert!(n.view_behind());
+    n.set_membership(view(3, 6, 1), 0).unwrap();
+    assert!(!n.view_behind());
 }
 
 #[test]
@@ -713,6 +846,38 @@ mod svc {
         c.net.nodes[1].tok_relinquish(1, FS, given);
         assert!(c.settle(1).is_empty());
         assert!(c.net.nodes[0].ts_held_by(&FS, 2).is_empty());
+    }
+
+    /// A server that has stopped serving a disk still runs what came in for
+    /// it: it answers no question about such a write by itself, and what it
+    /// runs names the disk, not a place in a list that changes (§13.5).
+    #[test]
+    fn a_write_to_a_disk_not_served_any_more_is_settled_all_the_same() {
+        let mut c = Cluster::new();
+        let sent = c.net.nodes[2].nsd_write(1, 1, [9; 16], 0, &[7u8; 4096]);
+        c.net.pump();
+        assert!(c.net.outs[0].iter().any(|o| matches!(
+            o,
+            Out::Serve { nsd_id, op: ServeOp::Write, .. } if *nsd_id == [9; 16]
+        )));
+        c.net.outs[0].clear();
+        c.net.nodes[0].set_nsds(ServeNsds { nsds: Vec::new() });
+        c.net.nodes[2].cancel(1);
+        c.net.nodes[2].nsd_settle(2, 1, [9; 16], sent);
+        c.net.nodes[2].nsd_flush(3, 1, [9; 16]);
+        c.net.pump();
+        assert!(matches!(
+            c.net.outs[0].as_slice(),
+            [Out::Serve { op: ServeOp::Settle, off, .. }] if *off == sent
+        ));
+        assert!(matches!(
+            c.net.outs[2].as_slice(),
+            [Out::NsdDone {
+                cookie: 3,
+                status: TessErr::NotServed,
+                ..
+            }]
+        ));
     }
 
     /// A write whose answer never came is settled by the xid it went out with,
@@ -1638,6 +1803,124 @@ mod svc {
         assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
     }
 
+    /// A token given back by a node in a newer view is not handed to one that
+    /// has not heard of it: the first may have written past a disk that is
+    /// down in its view, and the other would read that disk (§12.3).
+    #[test]
+    fn a_server_that_heard_of_a_newer_view_grants_nothing() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+        let now = c.net.now;
+        c.net.nodes[1].set_membership(view(3, 2, 2), now).unwrap();
+        c.net.nodes[1].update_roles(&[fs_role(1, &[])], &[]);
+        let seq = c.toks[1].shed(&KEY, false).unwrap();
+        c.net.nodes[1].tok_relinquish(1, FS, vec![(KEY, seq)]);
+        assert!(c.settle(1).is_empty());
+        assert!(c.net.nodes[0].ts_held_by(&FS, 2).is_empty());
+
+        // Node 3 and the server are both in the first view still.
+        c.net.nodes[2].tok_acquire(9, 1, FS, KEY, Mode::Ro);
+        let out = c.settle(2);
+        assert!(refused(&out), "node 3 knows of no newer view: {out:?}");
+        assert!(!c.net.nodes[2].node().view_behind());
+
+        // Granted once both are in the new one.
+        for i in [0, 2] {
+            let v = view(3, 2, i as u32 + 1);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[fs_role(1, &[])], &[]);
+        }
+        assert_eq!(c.acquire(2, Mode::Ro), Mode::Ro);
+    }
+
+    /// The holder comes to a newer view before it answers a revoke, and may
+    /// have written past a disk that is down there. The one that asked has
+    /// heard of that view by the answer: it does not take the token, which it
+    /// could hand on under its old view (§12.3).
+    #[test]
+    fn a_node_that_heard_of_a_newer_view_takes_no_token() {
+        let mut c = Cluster::new();
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+        c.deaf[1] = true;
+        c.net.nodes[2].tok_acquire(9, 1, FS, KEY, Mode::Ro);
+        assert!(c.settle(2).is_empty());
+        let (n, from, xid) = c.unanswered[0];
+        let now = c.net.now;
+        c.net.nodes[1].set_membership(view(3, 2, 2), now).unwrap();
+        c.net.nodes[1].update_roles(&[fs_role(1, &[])], &[]);
+        let _ = c.toks[1].begin_revoke(&KEY, true);
+        let rep = c.toks[1].end_revoke(1, KEY, Mode::Nl).to_vec().unwrap();
+        c.net.nodes[n].tok_revoke_reply(from, xid, &rep);
+        let out = c.settle(2);
+        assert!(refused(&out), "node 3 is behind: {out:?}");
+        assert!(c.net.nodes[2].node().view_behind());
+        // The server was not told: whoever asks next is sent to the holder.
+        assert!(!c.net.nodes[0].node().view_behind());
+        assert!(c.net.nodes[0].ts_held_by(&FS, 3).is_empty());
+        assert_eq!(c.net.nodes[0].ts_held_by(&FS, 2), [(KEY, Mode::Xw)]);
+
+        // It asks for none either, and gets it in the new view.
+        c.net.nodes[2].tok_acquire(10, 1, FS, KEY, Mode::Ro);
+        assert!(refused(&std::mem::take(&mut c.settle(2))));
+        c.deaf[1] = false;
+        for i in [0, 2] {
+            let v = view(3, 2, i as u32 + 1);
+            c.net.nodes[i].set_membership(v, now).unwrap();
+            c.net.nodes[i].update_roles(&[fs_role(1, &[])], &[]);
+        }
+        assert_eq!(c.acquire(2, Mode::Ro), Mode::Ro);
+    }
+
+    /// A node that hears of a newer view while its request is under way takes
+    /// neither the token nor the extras granted with it. The manager counts
+    /// them held, and still finds its way: whoever asks for them next gets
+    /// them, and so does the node itself in the new view.
+    #[test]
+    fn a_grant_refused_for_a_newer_view_is_in_nobodys_way() {
+        let mut c = Cluster::new();
+        let extra = TokenKey::InodeRec { unit: 77 };
+        // It holds the extra in a lower mode, and goes on doing so.
+        c.net.nodes[2].tok_acquire(8, 1, FS, extra, Mode::Ro);
+        let out = c.settle(2);
+        let [Out::TokDone { seq, .. }] = out.as_slice() else {
+            panic!("{out:?}");
+        };
+        c.toks[2].granted(extra, Mode::Ro, *seq);
+
+        c.net.nodes[2].tok_acquire_with(9, 1, FS, KEY, Mode::Xw, vec![(extra, Mode::Xw)]);
+        assert!(c.net.nodes[2].node_mut().view_coming(2));
+        let out = c.settle(2);
+        assert!(refused(&out), "granted before it is there: {out:?}");
+        assert!(c.net.nodes[2].take_extras(9).is_empty());
+        assert_eq!(c.net.nodes[0].ts_held_by(&FS, 3).len(), 2);
+        assert_eq!(c.toks[2].mode(&extra), Mode::Ro);
+
+        // A reader of the extra finds the reader that is left.
+        assert_eq!(c.acquire(1, Mode::Xw), Mode::Xw);
+        c.net.nodes[1].tok_acquire(9, 1, FS, extra, Mode::Ro);
+        let out = c.settle(1);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Out::TokDone {
+                    status: TessErr::Ok,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(c.toks[2].mode(&extra), Mode::Ro);
+        assert_eq!(
+            c.net.nodes[0].ts_held_by(&FS, 3),
+            [(extra, Mode::Ro)],
+            "as its answer said"
+        );
+
+        c.change_role(2, &fs_role(1, &[]));
+        assert!(c.settle(0).is_empty());
+        assert_eq!(c.acquire(2, Mode::Xw), Mode::Xw);
+    }
+
     /// An expelled node has dropped its tokens, but its journal still names
     /// them: it must not answer a revoke as if nothing was held (§14.5).
     #[test]
@@ -1833,6 +2116,402 @@ mod svc {
         tick(&mut c, 0);
         assert_eq!(c.recover, vec![(0, 3)], "recovered a second time");
         assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// A holder restarts, and a manager notices before the new file system
+    /// manager does. That one says that it recovers nobody: it does not know
+    /// yet, and the holder's journal is not replayed.
+    #[test]
+    fn a_restart_the_manager_has_not_heard_of_is_not_forgotten() {
+        let mut c = Cluster::new_sharded(2, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        let role = FsRole {
+            epoch: 2,
+            ..fs_role(1, &[2])
+        };
+        let install = |c: &mut Cluster, n: u32| {
+            let now = c.net.now;
+            let node = &mut c.net.nodes[n as usize - 1];
+            node.update_roles(core::slice::from_ref(&role), &[]);
+            node.set_membership(view(3, 2, n), now).unwrap();
+            node.update_roles(core::slice::from_ref(&role), &[]);
+        };
+        // Node 1 has the role now, and node 3 tells it what it holds.
+        install(&mut c, 1);
+        install(&mut c, 3);
+        tick(&mut c, 0);
+        // Node 3 restarts; only node 2, which is behind, hears of it.
+        c.net.nodes[2].node_mut().shutdown();
+        c.net.dead[2] = true;
+        c.settle(0);
+        c.net.cut = Some((0, 2));
+        c.net.nodes[2] = Services::new(Node::new([0x33; 16]));
+        c.net.dead[2] = false;
+        c.toks[2] = TokClient::new();
+        c.unmounted[2] = true;
+        install(&mut c, 3);
+        tick(&mut c, 0);
+        install(&mut c, 2);
+        tick(&mut c, 0);
+        assert!(c.recover.is_empty());
+        c.net.nodes[0].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(0);
+        assert!(refused(&out), "its journal is not replayed: {out:?}");
+        // Then the manager hears of it too.
+        c.net.cut = None;
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// A node fails holding a token, comes back, and says that it holds
+    /// nothing to a manager that rebuilds its table. That one then gets the
+    /// file system too, and the node fails again: the table still being
+    /// rebuilt waits for the journal like those it gained.
+    #[test]
+    fn a_table_being_rebuilt_waits_for_a_new_managers_recovery() {
+        let mut c = Cluster::new_sharded(1, vec![1]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        let install = |c: &mut Cluster, n: u32, epoch: u64, fsm: u32, x: bool, gone: &[u32]| {
+            let role = FsRole {
+                epoch,
+                ..fs_role(fsm, &[if epoch == 2 { 1 } else { 2 }])
+            };
+            let now = c.net.now;
+            let mut v = view(3, epoch, n);
+            v.members[2].incarnation = 1;
+            if !x {
+                v.members.pop();
+            }
+            let node = &mut c.net.nodes[n as usize - 1];
+            node.update_roles(core::slice::from_ref(&role), &[]);
+            node.set_membership(v, now).unwrap();
+            node.update_roles(core::slice::from_ref(&role), gone);
+        };
+        // It is gone in view 2 and back in view 3, of which node 1 does not
+        // hear.
+        c.net.frozen[0] = true;
+        c.net.dead[2] = true;
+        install(&mut c, 2, 2, 1, false, &[3]);
+        tick(&mut c, 1);
+        c.net.dead[2] = false;
+        c.net.nodes[2] = Services::new(Node::new([0x33; 16]));
+        c.toks[2] = TokClient::new();
+        c.unmounted[2] = true;
+        install(&mut c, 2, 3, 1, true, &[]);
+        install(&mut c, 3, 3, 1, true, &[]);
+        tick(&mut c, 1);
+        let st = c.net.nodes[1].status();
+        assert!(st.ts.iter().any(|t| t.pending == [1]), "{:?}", st.ts);
+        // And gone in view 4.
+        c.net.dead[2] = true;
+        c.net.frozen[0] = false;
+        install(&mut c, 1, 4, 2, false, &[3]);
+        install(&mut c, 2, 4, 2, false, &[3]);
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.recover, vec![(1, 3)]);
+        c.net.nodes[0].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(0);
+        assert!(refused(&out), "its journal is not replayed: {out:?}");
+        c.net.nodes[1].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// Who is a member as which incarnation, of the module with which boot id
+    /// (its bytes; 0: not recorded).
+    type Lives = [(u32, u32, u8); 3];
+    const FIRST: Lives = [(1, 0, 1), (2, 0, 2), (3, 0, 3)];
+
+    /// View `epoch` with the boot ids recorded, as node `n` gets it.
+    fn lives_view(epoch: u64, n: u32, lives: &Lives) -> Membership {
+        let mut v = view(3, epoch, n);
+        for (m, &(node, inc, boot)) in v.members.iter_mut().zip(lives) {
+            assert_eq!(m.node, node);
+            m.incarnation = inc;
+            m.boot = match boot {
+                0 => 0,
+                b => tess_proto::ctl::boot_tag(&[b; 16]),
+            };
+        }
+        v
+    }
+
+    /// Node `n` gets view `epoch`, its roles as the module takes them.
+    fn install(c: &mut Cluster, n: u32, epoch: u64, lives: &Lives, role: &FsRole) {
+        let now = c.net.now;
+        let node = &mut c.net.nodes[n as usize - 1];
+        let role = FsRole {
+            epoch,
+            ..role.clone()
+        };
+        node.update_roles(core::slice::from_ref(&role), &[]);
+        let before = node.node().members();
+        node.set_membership(lives_view(epoch, n, lives), now)
+            .unwrap();
+        let after = node.node().members();
+        let gone: Vec<u32> = before
+            .iter()
+            .filter(|b| !after.contains(b))
+            .map(|b| b.0)
+            .collect();
+        node.update_roles(core::slice::from_ref(&role), &gone);
+    }
+
+    /// Node `n` gets a module with boot id `boot`; it is in no view yet.
+    fn restart(c: &mut Cluster, n: u32, boot: u8) {
+        let i = n as usize - 1;
+        c.net.nodes[i].node_mut().shutdown();
+        c.net.dead[i] = true;
+        c.settle(0);
+        c.net.nodes[i] = Services::new(Node::new([boot; 16]));
+        c.net.dead[i] = false;
+        c.toks[i] = TokClient::new();
+        c.unmounted[i] = true;
+    }
+
+    /// A holder restarts, and its daemon gives the new module the incarnation
+    /// of the old one: nobody talks to it, so nobody takes its "nothing held"
+    /// for the token given up, also when the partition moves. Once the view
+    /// says that it restarted its journal is replayed, though the file system
+    /// manager never had a connection to it.
+    #[test]
+    fn a_restarted_holder_is_recovered_when_its_partition_moves() {
+        let mut c = Cluster::new_sharded(1, vec![1]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        for n in 1..=3 {
+            install(&mut c, n, 2, &FIRST, &fs_role(1, &[1]));
+        }
+        tick(&mut c, 0);
+        assert!(c.net.all_up(), "recording the boot ids breaks nothing");
+        restart(&mut c, 3, 0x33);
+        c.net.cut = Some((0, 2));
+        let now = c.net.now;
+        // Its own module refuses the view that names the one before it.
+        assert_eq!(
+            c.net.nodes[2].set_membership(lives_view(2, 3, &FIRST), now),
+            Err(TessErr::Denied)
+        );
+        let mut hidden = FIRST;
+        hidden[2].2 = 0;
+        install(&mut c, 3, 2, &hidden, &fs_role(1, &[1]));
+        for n in 1..=3 {
+            let lives = if n == 3 { hidden } else { FIRST };
+            install(&mut c, n, 3, &lives, &fs_role(1, &[2]));
+        }
+        for _ in 0..3 {
+            tick(&mut c, 0);
+        }
+        c.net.nodes[1].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(1);
+        assert!(refused(&out), "node 3's journal is not replayed: {out:?}");
+        assert!(c.recover.is_empty());
+        // It claims an incarnation of its own.
+        let lives = [(1, 0, 1), (2, 0, 2), (3, 1, 0x33)];
+        for n in 1..=3 {
+            install(&mut c, n, 4, &lives, &fs_role(1, &[2]));
+        }
+        for _ in 0..3 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.net.nodes[1].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(1);
+        assert!(refused(&out), "node 3's journal is not replayed: {out:?}");
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(1, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// The file system manager restarts before it told the others of a journal
+    /// it replayed, and nobody heard it go: its new incarnation tells them to
+    /// ask again.
+    #[test]
+    fn a_file_system_manager_restarted_before_its_notice_is_asked_again() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        new_view(&mut c, 2, &[(1, 0), (2, 0)], &fs_role(1, &[2]), &[3]);
+        c.settle(0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.toks[2] = TokClient::new();
+        c.unmounted[2] = true;
+        for n in 1..=3 {
+            let lives = [(1, 0, 1), (2, 0, 2), (3, 1, 3)];
+            install(&mut c, n, 3, &lives, &fs_role(1, &[2]));
+        }
+        c.settle(0);
+        // The notice does not get through.
+        c.net.cut = Some((0, 1));
+        c.net.hang_up(0);
+        c.net.nodes[0].recovered(FS, 3);
+        c.settle(0);
+        restart(&mut c, 1, 0x44);
+        c.net.cut = None;
+        for n in 1..=3 {
+            let lives = [(1, 1, 0x44), (2, 0, 2), (3, 1, 3)];
+            install(&mut c, n, 4, &lives, &fs_role(1, &[2]));
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        // Node 1's own journal, and that of node 3 if its report left doubt.
+        for (_, x) in std::mem::take(&mut c.recover) {
+            c.net.nodes[0].recovered(FS, x);
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.acquire_auto(1, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// A manager restarts: what it grants then is newer than all it granted
+    /// before, so nobody drops a grant.
+    #[test]
+    fn grants_of_a_restarted_manager_are_taken() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        for _ in 0..10 {
+            assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+            assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+        }
+        // Node 1 gives it back (as the module's shrinker does): nobody has it.
+        c.toks[0] = TokClient::new();
+        restart(&mut c, 2, 0x55);
+        for n in 1..=3 {
+            let lives = [(1, 0, 1), (2, 1, 0x55), (3, 0, 3)];
+            install(&mut c, n, 2, &lives, &fs_role(1, &[2]));
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        for (_, x) in std::mem::take(&mut c.recover) {
+            c.net.nodes[0].recovered(FS, x);
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        assert_eq!(c.toks[2].mode(&k), Mode::Xw, "the grant was dropped");
+    }
+
+    /// The file system manager, the only manager, restarts holding a token:
+    /// it recovers the journal of its own last life.
+    #[test]
+    fn a_restarted_file_system_manager_recovers_its_last_life() {
+        let mut c = Cluster::new_sharded(1, vec![1]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+        restart(&mut c, 1, 0x44);
+        for n in 1..=3 {
+            let lives = [(1, 1, 0x44), (2, 0, 2), (3, 0, 3)];
+            install(&mut c, n, 2, &lives, &fs_role(1, &[1]));
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        c.net.nodes[1].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(1);
+        assert!(refused(&out), "node 1's journal is not replayed: {out:?}");
+        assert_eq!(c.recover, vec![(0, 1)]);
+        c.net.nodes[0].recovered(FS, 1);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(1, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// The file system manager asks about a node that failed again, and its
+    /// notice of the recovery before arrives only then (another connection,
+    /// or it was put off).
+    #[test]
+    fn a_notice_overtaken_by_the_next_question_is_void() {
+        use tess_proto::catalog::{self, Body, EXT_FS_ID};
+        use tess_proto::frame;
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        let mut b = Body::TokRecovered(tess_proto::msg::TokRecovered { node: 3, inc: 0 })
+            .encode()
+            .unwrap();
+        catalog::push_ext(&mut b, EXT_FS_ID, &FS).unwrap();
+        let (svc, op) = catalog::Op::TokRecovered.code();
+        c.net.nodes[0].node_mut().call(2, svc, op, &b, &[]).unwrap();
+        while let Some(Out::Net(a)) = c.net.nodes[0].pop() {
+            c.net.apply(0, a);
+        }
+        let notice = std::mem::take(&mut c.net.wire);
+        assert_eq!(notice.len(), 1);
+        new_view(&mut c, 2, &[(1, 0), (2, 0)], &fs_role(1, &[2]), &[3]);
+        c.settle(0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        // Sent in this view, as far as node 2 can tell.
+        c.net.wire = notice
+            .into_iter()
+            .map(|(i, conn, bytes)| {
+                let Ok(frame::Parsed::Frame { frame: f, .. }) = frame::parse(&bytes) else {
+                    panic!("one frame");
+                };
+                let mut h = f.header;
+                h.mem_epoch = 2;
+                (i, conn, frame::build(h, f.body, f.bulk).unwrap())
+            })
+            .collect();
+        c.settle(0);
+        c.net.nodes[0].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(0);
+        assert!(refused(&out), "its journal is not replayed: {out:?}");
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
+    }
+
+    /// The notice of a recovery comes late, or again: the node is back since,
+    /// has a new token, and restarted once more. The notice is not of that.
+    #[test]
+    fn a_late_notice_is_not_of_a_later_restart() {
+        use tess_proto::catalog::{self, Body, EXT_FS_ID};
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        let k = TokenKey::InodeObj { ino: 100 };
+        assert_eq!(c.acquire_auto(2, k, Mode::Xw), Mode::Xw);
+        c.net.nodes[2].node_mut().shutdown();
+        c.net.dead[2] = true;
+        c.settle(0);
+        // Node 2 hears of the restart, the file system manager does not.
+        c.net.cut = Some((0, 2));
+        c.net.nodes[2] = Services::new(Node::new([0x33; 16]));
+        c.net.dead[2] = false;
+        c.toks[2] = TokClient::new();
+        let now = c.net.now;
+        c.net.nodes[2].set_membership(view(3, 1, 3), now).unwrap();
+        c.net.nodes[2].update_roles(&[fs_role(1, &[2])], &[]);
+        tick(&mut c, 0);
+        let mut b = Body::TokRecovered(tess_proto::msg::TokRecovered { node: 3, inc: 0 })
+            .encode()
+            .unwrap();
+        catalog::push_ext(&mut b, EXT_FS_ID, &FS).unwrap();
+        let (svc, op) = catalog::Op::TokRecovered.code();
+        c.net.nodes[0].node_mut().call(2, svc, op, &b, &[]).unwrap();
+        c.settle(0);
+        assert!(c.recover.is_empty());
+        c.net.nodes[0].tok_acquire(9, 0, FS, k, Mode::Xw);
+        let out = c.settle(0);
+        assert!(refused(&out), "its journal is not replayed: {out:?}");
+        c.net.cut = None;
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(0, k, Mode::Xw), Mode::Xw);
     }
 
     /// The file system manager restarts before it told the others of a journal
@@ -2187,6 +2866,276 @@ mod svc {
                 self.plocks[i].apply(0, &lock);
             }
             *status
+        }
+    }
+
+    // ---- POSIX locks of a node that fails, or whose mount withdraws -------------
+
+    use tess_proto::msg::plock::{SET, UNLOCK, WRITE};
+    const INO: u64 = 100;
+
+    /// Node `n` gets view `epoch` with `members` (node, incarnation).
+    fn install_members(c: &mut Cluster, n: u32, epoch: u64, members: &[(u32, u32)], role: &FsRole) {
+        let now = c.net.now;
+        let mut v = view(3, epoch, n);
+        v.members.retain(|m| members.iter().any(|x| x.0 == m.node));
+        for m in &mut v.members {
+            m.incarnation = members.iter().find(|x| x.0 == m.node).unwrap().1;
+        }
+        let node = &mut c.net.nodes[n as usize - 1];
+        let role = FsRole {
+            epoch,
+            ..role.clone()
+        };
+        node.update_roles(core::slice::from_ref(&role), &[]);
+        let mut gone = node.node().members();
+        node.set_membership(v, now).unwrap();
+        let after = node.node().members();
+        gone.retain(|m| !after.contains(m));
+        let gone: Vec<u32> = gone.iter().map(|m| m.0).collect();
+        node.update_roles(core::slice::from_ref(&role), &gone);
+    }
+
+    /// A request for a lock of [`INO`] by `owner` of node `i`, on its way.
+    fn late_plock(c: &mut Cluster, i: usize, owner: u64, kind: u8) -> VecDeque<Frame> {
+        let lock = tess_proto::msg::Plock {
+            ino: INO,
+            owner,
+            pid: 1,
+            start: 0,
+            end: 9,
+            kind,
+        };
+        let req = tess_proto::msg::PlockReq { op: SET, lock };
+        c.net.nodes[i].plock(6, 0, FS, req);
+        while let Some(Out::Net(a)) = c.net.nodes[i].pop() {
+            c.net.apply(i, a);
+        }
+        c.net.nodes[i].cancel(6);
+        assert_eq!(c.net.wire.len(), 1);
+        std::mem::take(&mut c.net.wire)
+    }
+    type Frame = (usize, ConnId, Vec<u8>);
+
+    /// The mount of node 3 withdraws, and nobody is told yet.
+    fn withdraw(c: &mut Cluster) {
+        c.net.nodes[2].withdraw_begin(FS);
+        c.toks[2] = TokClient::new();
+        c.plocks[2] = tess_core::plock::PlockTable::new();
+        c.unmounted[2] = true;
+        c.net.nodes[2].tok_withdraw(0, FS);
+    }
+
+    /// Another mount follows on node 3.
+    fn mount_again(c: &mut Cluster) {
+        c.net.nodes[2].withdraw_forget(&FS);
+        assert_eq!(c.acquire_auto(2, KEY, Mode::Ro), Mode::Ro);
+        c.unmounted[2] = false;
+    }
+
+    /// Of a lock request nobody waits for any more nothing comes once its mount
+    /// is recovered, whether the home handled a later one of its owner or not.
+    #[test]
+    fn a_late_lock_request_of_a_withdrawn_mount_is_void() {
+        for handled_later in [true, false] {
+            let mut c = Cluster::new_sharded(1, vec![2]);
+            assert_eq!(c.acquire_auto(2, KEY, Mode::Ro), Mode::Ro);
+            let late = late_plock(&mut c, 2, 1, WRITE);
+            if handled_later {
+                for kind in [WRITE, UNLOCK] {
+                    assert_eq!(c.plock_auto(2, INO, SET, 1, kind, 0, 9), TessErr::Ok);
+                }
+            }
+            withdraw(&mut c);
+            c.settle(0);
+            assert_eq!(c.recover, vec![(0, 3)]);
+            c.net.nodes[0].recovered(FS, 3);
+            tick(&mut c, 0);
+            mount_again(&mut c);
+            c.net.wire = late;
+            tick(&mut c, 0);
+            let held = c.net.nodes[1].plocks_of_node(&FS, 3);
+            assert!(held.is_empty(), "handled later: {handled_later}: {held:?}");
+            // The next mount's requests count.
+            assert_eq!(c.plock_auto(2, INO, SET, 1, WRITE, 0, 9), TessErr::Ok);
+        }
+    }
+
+    /// A node comes back with a boot id lower, or higher, than its last one:
+    /// what the home remembers of the requests of its last life says nothing of
+    /// those of this one.
+    #[test]
+    fn the_order_of_lock_requests_starts_anew_with_a_node() {
+        for boot in [2, 0x33] {
+            let mut c = Cluster::new_sharded(1, vec![1]);
+            let others = |c: &mut Cluster, from: u64| {
+                for o in from..from + 100 {
+                    assert_eq!(c.plock_auto(2, INO + 1, SET, o, UNLOCK, 0, 9), TessErr::Ok);
+                }
+            };
+            // It holds nothing when it fails: there is nothing to recover.
+            others(&mut c, 1_000);
+            // Gone in view 2.
+            c.net.dead[2] = true;
+            c.net.nodes[2].node_mut().shutdown();
+            c.settle(0);
+            for n in 1..=2 {
+                install_members(&mut c, n, 2, &[(1, 0), (2, 0)], &fs_role(1, &[1]));
+            }
+            tick(&mut c, 0);
+            assert!(c.recover.is_empty());
+            c.net.nodes[2] = Services::new(Node::new([boot; 16]));
+            c.net.dead[2] = false;
+            for n in 1..=3 {
+                install_members(&mut c, n, 3, &[(1, 0), (2, 0), (3, 1)], &fs_role(1, &[1]));
+            }
+            tick(&mut c, 0);
+            c.toks[2] = TokClient::new();
+            assert_eq!(c.acquire_auto(2, KEY, Mode::Ro), Mode::Ro);
+            let late = late_plock(&mut c, 2, 1, WRITE);
+            for kind in [WRITE, UNLOCK] {
+                assert_eq!(c.plock_auto(2, INO, SET, 1, kind, 0, 9), TessErr::Ok);
+            }
+            others(&mut c, 2_000);
+            c.net.wire = late;
+            c.settle(0);
+            let held = c.net.nodes[0].plocks_of_node(&FS, 3);
+            assert!(held.is_empty(), "boot {boot:#x}: {held:?}");
+        }
+    }
+
+    /// Node 2 becomes the lock home in view 2, and node 3 tells it of its lock.
+    /// Node 1, the file system manager, does not answer it yet.
+    fn reported_lock() -> Cluster {
+        let mut c = Cluster::new_sharded(1, vec![1]);
+        assert_eq!(c.acquire_auto(2, KEY, Mode::Ro), Mode::Ro);
+        assert_eq!(c.plock_auto(2, INO, SET, 7, WRITE, 0, 9), TessErr::Ok);
+        c.slow[0] = true;
+        c
+    }
+    const ALL: [(u32, u32); 3] = [(1, 0), (2, 0), (3, 0)];
+
+    /// The mount withdraws and is recovered after it reported its locks to a
+    /// home that waits for others still. They are gone, whether the home hears
+    /// that the node needs no recovery any more, or, the file system manager
+    /// being another one, has every member report once more.
+    #[test]
+    fn a_home_drops_what_was_reported_before_a_recovery() {
+        for other_fsm in [false, true] {
+            let mut c = reported_lock();
+            for n in 1..=3 {
+                install_members(&mut c, n, 2, &ALL, &fs_role(1, &[2]));
+            }
+            tick(&mut c, 0);
+            assert_eq!(c.net.nodes[1].plocks_of_node(&FS, 3).len(), 1);
+            withdraw(&mut c);
+            tick(&mut c, 0);
+            assert_eq!(c.recover, vec![(0, 3)]);
+            c.net.nodes[0].recovered(FS, 3);
+            tick(&mut c, 0);
+            mount_again(&mut c);
+            c.slow[0] = false;
+            if other_fsm {
+                c.late_reports.clear();
+                for n in 1..=3 {
+                    install_members(&mut c, n, 3, &ALL, &fs_role(2, &[2]));
+                }
+            } else {
+                for r in std::mem::take(&mut c.late_reports) {
+                    c.send_report(r);
+                }
+            }
+            for _ in 0..5 {
+                tick(&mut c, 0);
+            }
+            assert_eq!(c.plock_auto(0, INO, SET, 1, WRITE, 0, 9), TessErr::Ok);
+        }
+    }
+
+    /// Node 3 fails after it reported its lock to a home that waits for others
+    /// still, is recovered, and comes back. Every member reports once more, to
+    /// a new file system manager: the lock of its last life is not among them.
+    #[test]
+    fn a_new_report_of_a_node_replaces_the_locks_of_the_last() {
+        let mut c = reported_lock();
+        for n in 1..=3 {
+            install_members(&mut c, n, 2, &ALL, &fs_role(1, &[2]));
+        }
+        tick(&mut c, 0);
+        assert_eq!(c.net.nodes[1].plocks_of_node(&FS, 3).len(), 1);
+        c.net.nodes[2].node_mut().shutdown();
+        c.net.dead[2] = true;
+        c.settle(0);
+        for n in 1..=2 {
+            install_members(&mut c, n, 3, &ALL[..2], &fs_role(1, &[2]));
+        }
+        tick(&mut c, 0);
+        assert_eq!(c.recover, vec![(0, 3)]);
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        c.net.nodes[2] = Services::new(Node::new([0x33; 16]));
+        c.net.dead[2] = false;
+        c.toks[2] = TokClient::new();
+        c.plocks[2] = tess_core::plock::PlockTable::new();
+        c.unmounted[2] = true;
+        let back = [(1, 0), (2, 0), (3, 1)];
+        for n in 1..=3 {
+            install_members(&mut c, n, 4, &back, &fs_role(1, &[2]));
+        }
+        tick(&mut c, 0);
+        assert_eq!(c.acquire_auto(2, KEY, Mode::Ro), Mode::Ro);
+        c.unmounted[2] = false;
+        c.slow[0] = false;
+        c.late_reports.clear();
+        for n in 1..=3 {
+            install_members(&mut c, n, 5, &back, &fs_role(2, &[2]));
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.plock_auto(0, INO, SET, 1, WRITE, 0, 9), TessErr::Ok);
+    }
+
+    /// Node 3 told the home of a later view of its lock. The recovery of its
+    /// mount is one of that view, too: this home would not hear of one before.
+    #[test]
+    fn a_withdraw_waits_for_the_view_its_node_heard_of() {
+        let mut c = reported_lock();
+        install_members(&mut c, 2, 2, &ALL, &fs_role(1, &[2]));
+        tick(&mut c, 0);
+        assert_eq!(c.net.nodes[1].plocks_of_node(&FS, 3).len(), 1);
+        withdraw(&mut c);
+        tick(&mut c, 0);
+        assert!(c.recover.is_empty(), "{:?}", c.recover);
+        assert!(c.net.nodes[2].withdraw_pending(&FS));
+        c.slow[0] = false;
+        c.late_reports.clear();
+        for n in [1, 3] {
+            install_members(&mut c, n, 2, &ALL, &fs_role(1, &[2]));
+        }
+        for _ in 0..5 {
+            tick(&mut c, 0);
+        }
+        assert_eq!(c.recover, vec![(0, 3)]);
+        assert!(!c.net.nodes[2].withdraw_pending(&FS));
+        c.net.nodes[0].recovered(FS, 3);
+        tick(&mut c, 0);
+        assert_eq!(c.plock_auto(0, INO, SET, 1, WRITE, 0, 9), TessErr::Ok);
+    }
+
+    /// A withdrawn mount gets no lock, and has none to clear.
+    #[test]
+    fn a_withdrawn_mount_asks_for_no_lock() {
+        let mut c = Cluster::new_sharded(1, vec![2]);
+        assert_eq!(c.acquire_auto(2, KEY, Mode::Ro), Mode::Ro);
+        c.net.nodes[2].withdraw_begin(FS);
+        for acked in [false, true] {
+            assert_eq!(c.net.nodes[2].withdraw_acked(&FS), acked);
+            assert_eq!(c.plock_auto(2, INO, SET, 1, WRITE, 0, 9), TessErr::Denied);
+            assert_eq!(c.plock_auto(2, INO, SET, 1, UNLOCK, 0, 9), TessErr::Ok);
+            assert!(c.net.nodes[1].plocks_empty(&FS));
+            c.net.nodes[2].tok_withdraw(0, FS);
+            c.settle(0);
         }
     }
 
@@ -3023,6 +3972,7 @@ fn multipath_failover_and_ipv6_endpoints() {
                 tcp: ep1_a,
                 extra_tcp: vec![ep1_b],
                 incarnation: 0,
+                boot: 0,
                 pubkey: [0; 32],
             },
             Member {
@@ -3030,6 +3980,7 @@ fn multipath_failover_and_ipv6_endpoints() {
                 tcp: ep2_a,
                 extra_tcp: vec![ep2_b],
                 incarnation: 0,
+                boot: 0,
                 pubkey: [0; 32],
             },
         ],
@@ -3222,6 +4173,7 @@ fn x25519_revocation_and_bulk_tamper_rejected() {
                 tcp: Endpoint::v4([10, 0, 0, node as u8], 1191),
                 extra_tcp: Vec::new(),
                 incarnation: 0,
+                boot: 0,
                 pubkey,
             })
             .collect(),

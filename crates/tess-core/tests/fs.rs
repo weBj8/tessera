@@ -90,7 +90,13 @@ impl Disks {
                 to,
                 alt,
                 len,
+                spare,
             } => {
+                let up = |l: &Loc| !self.down.contains(&tess_core::fs::split_disk(l.disk).0);
+                assert!(
+                    spare || up(&to) || alt.iter().any(up),
+                    "the only copy, on a down disk"
+                );
                 let b = self.read_any(from, from_alt, len as usize);
                 for l in core::iter::once(&to).chain(alt.iter()) {
                     self.put(*l, &b);
@@ -4603,6 +4609,7 @@ fn copies_harness_sequence() {
                         to: m.to,
                         alt: tess_core::fs::cache::Alts::NONE,
                         len: bs as u64,
+                        spare: false,
                     });
                 }
                 drive(fs, d, |x| x.move_switch(*f, sel, &mv)).unwrap();
@@ -5063,6 +5070,56 @@ fn commit_writes_with_copies_merge_and_report_every_owner() {
             "owner {o} not listed: {scope:?} of {owners:?}"
         );
     }
+}
+
+/// A disk that goes down while a commit's I/O runs: what the group missed
+/// there goes on the list with the next one, the journal's pages as the
+/// journal's inode (not as "every inode", §12.4). A disk down when the
+/// commit is built is listed in its own group.
+#[test]
+fn a_disk_lost_during_a_commit_is_listed_by_the_next() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs_meta(1, &[0, 0], 0, 1, 2);
+    let mut fs = d.mount(id, 0);
+    let dir = create(&mut fs, &mut d, ROOT, "a", mode::S_IFDIR | 0o755).unwrap();
+    // Past what the directory's inode holds.
+    for i in 0..100 {
+        create(&mut fs, &mut d, dir, &format!("f{i}"), mode::S_IFREG).unwrap();
+    }
+    assert!(fs.commit_lists().is_empty());
+    let mut c = drive(&mut fs, &mut d, |x| x.sync_begin(false))
+        .unwrap()
+        .unwrap();
+    let listed = fs.commit_lists();
+    // Disk 2 goes down now.
+    let mut misses = Vec::new();
+    while let Some(io) = c.pop_io() {
+        if let IoReq::Write { loc, data, alt } = &io {
+            for l in core::iter::once(loc).chain(alt.iter()) {
+                if l.disk == 2 && !listed.contains(&2) {
+                    misses.push((*l, data.len() as u64));
+                }
+            }
+        }
+        d.down = vec![2];
+        assert!(d.exec(io).is_none());
+    }
+    assert!(!misses.is_empty());
+    for (l, len) in misses {
+        fs.missed_meta(l, len);
+    }
+    fs.sync_end(&c, true);
+    fs.set_down_disks([2].into_iter().collect());
+    assert!(fs.commit_lists().contains(&2));
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert_eq!(fs.pending_misses(), 0);
+    let all = drive(&mut fs, &mut d, |x| x.load_repair_scope(2)).unwrap();
+    assert!(!all, "the repair visits every inode");
+    let scope = drive(&mut fs, &mut d, |x| x.repair_inodes_from(2, 0, 1000)).unwrap();
+    assert!(scope.contains(&dir), "{dir} not listed: {scope:?}");
+    // Recovering: written, a miss there is not foreseen.
+    fs.set_recovering_disks([2].into_iter().collect());
+    assert!(fs.commit_lists().is_empty());
 }
 
 /// The I/O a commit queued.
@@ -10601,4 +10658,354 @@ fn checkpoint_begin_runs_unlocked_and_clears_replay_window() {
     let mut fs2 = d.mount(id, 0);
     let rep = drive(&mut fs2, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
+}
+
+/// Writing to a block a snapshot keeps copies it first (§16.1). With one copy
+/// of data nothing else holds the block in its new place: the copy may not be
+/// skipped, whatever became of its disk.
+#[test]
+fn a_copy_on_write_of_a_single_copy_is_never_spare() {
+    let mut d = Disks::new(&[64 * MB, 64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let bs = fs.block_size() as usize;
+    let a = create(&mut fs, &mut d, ROOT, "a", mode::S_IFREG | 0o644).unwrap();
+    write_file(&mut fs, &mut d, a, &vec![7; bs]);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    drive(&mut fs, &mut d, |x| x.snapshot_create(b"s", now())).unwrap();
+    let mut copies = 0;
+    loop {
+        let r = fs.map(a, 0, true);
+        while let Some(io) = fs.pop_io() {
+            if let IoReq::Copy { spare, .. } = io {
+                assert!(!spare);
+                copies += 1;
+            }
+            if let Some((loc, b)) = d.exec(io) {
+                fs.fill(loc, b);
+            }
+        }
+        match r {
+            Err(FsError::Need) => {}
+            r => {
+                r.unwrap();
+                break;
+            }
+        }
+    }
+    assert_eq!(copies, 1);
+
+    // ---- a disk's repair and the misses it must find (§12.4, §12.7) -------------
+}
+
+/// Overwrite block `b` of `f` as the kernel does: every copy whose disk is
+/// not down, the misses recorded.
+fn overwrite(fs: &mut Fs, d: &mut Disks, f: u64, b: u64, v: u8) {
+    use tess_core::fs::bmap::Create;
+    let bs = fs.block_size() as usize;
+    let (loc, alt, _) = drive(fs, d, |x| x.map_copies(f, b, Create::Whole))
+        .unwrap()
+        .unwrap();
+    let data = vec![v; bs];
+    d.exec(IoReq::Write { loc, data, alt });
+    drive(fs, d, |x| x.written(f, b)).unwrap();
+    for c in core::iter::once(loc).chain(alt.iter().copied()) {
+        if d.down.contains(&tess_core::fs::split_disk(c.disk).0) {
+            fs.missed_data(f, b, c);
+        }
+    }
+}
+
+/// Run the I/O `fs` queued; copies on down disks miss it and are reported.
+fn pump_missing(fs: &mut Fs, d: &mut Disks) {
+    while let Some(io) = fs.pop_io() {
+        let mut missed = Vec::new();
+        if let IoReq::Write { loc, data, alt } = &io {
+            for c in core::iter::once(loc).chain(alt.iter()) {
+                if d.down.contains(&tess_core::fs::split_disk(c.disk).0) {
+                    missed.push((*c, data.len() as u64));
+                }
+            }
+        }
+        if let Some((loc, b)) = d.exec(io) {
+            fs.fill(loc, b);
+        }
+        for (c, len) in missed {
+            fs.missed_copy(c, len);
+        }
+    }
+}
+
+/// A file with a block that has two copies, committed; the disk of the
+/// second.
+fn two_copies(d: &mut Disks) -> ([u8; 16], Fs, u64, u32) {
+    let id = d.mkfs_meta(2, &[], 0, 2, 2);
+    let mut fs = d.mount(id, 0);
+    let f = create(&mut fs, d, ROOT, "f", mode::S_IFREG | 0o644).unwrap();
+    overwrite(&mut fs, d, f, 0, 1);
+    drive(&mut fs, d, |x| x.sync()).unwrap();
+    drive(&mut fs, d, |x| x.checkpoint()).unwrap();
+    let dd = drive(&mut fs, d, |x| x.debug_block_copies(f)).unwrap()[0].addr[1].disk;
+    (id, fs, f, dd)
+}
+
+/// Slot 0 is recovered while `dd` is as `d` says, then `dd` is repaired from
+/// slot 1: the inodes the repair visits (`None`: every one).
+fn recover_then_scope(d: &mut Disks, id: [u8; 16], dd: u32) -> Option<Vec<u64>> {
+    let mut r = Fs::recovery(id, 0, r_disks(d), 16 * MB as usize);
+    r.set_down_disks([dd].into_iter().collect());
+    r.set_recovering_disks(d.recovering.iter().copied().collect());
+    drive(&mut r, d, |x| x.mount(now())).unwrap();
+    drop(r);
+    d.down.clear();
+    d.recovering = vec![dd];
+    let mut fs = Fs::new(id, 1, 0, 1, r_disks(d), 64 * MB as usize);
+    fs.set_down_disks([dd].into_iter().collect());
+    fs.set_recovering_disks([dd].into_iter().collect());
+    drive(&mut fs, d, |x| x.mount(now())).unwrap();
+    drive(&mut fs, d, |x| x.repair_gen(dd, false)).unwrap();
+    if drive(&mut fs, d, |x| x.load_repair_scope(dd)).unwrap() {
+        return None;
+    }
+    Some(drive(&mut fs, d, |x| x.repair_inodes_from(dd, 0, 1000)).unwrap())
+}
+
+/// A node writes past a down disk (or one being repaired since), gives the file's token up before the miss
+/// is committed, and fails; the disk is being repaired by the time its journal
+/// is replayed (specs/quint/repair.qnt, LISTS_RECOVERING). The repair has to
+/// find the file by the write intent.
+#[test]
+fn open_writes_are_listed_for_a_disk_being_repaired() {
+    // The stale bit of a disk known to be down is set as the write is mapped
+    // (it goes to one copy); of one that goes down then, after it.
+    for (known, recovering) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+        let (id, mut fs, f, dd) = two_copies(&mut d);
+        d.down = vec![dd];
+        if known {
+            fs.set_down_disks([dd].into_iter().collect());
+        }
+        overwrite(&mut fs, &mut d, f, 0, 7);
+        drop(fs);
+        if recovering {
+            d.down.clear();
+            d.recovering = vec![dd];
+        }
+        let scope = recover_then_scope(&mut d, id, dd).unwrap();
+        assert!(
+            scope.contains(&f),
+            "{known} {recovering}: {f} not in {scope:?}"
+        );
+    }
+}
+
+/// A file's metanode maps a write of another node past a down disk: the
+/// writer is not told of the copy it misses, so its stale bit is durable
+/// before the answer (INTENT_PAST_DOWN).
+#[test]
+fn a_miss_mapped_for_another_node_is_durable_first() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let (id, mut fs, f, dd) = two_copies(&mut d);
+    d.down = vec![dd];
+    fs.set_down_disks([dd].into_iter().collect());
+    let v = drive(&mut fs, &mut d, |x| x.map_whole_range_for_other(f, 0, 1)).unwrap();
+    assert!(v[0].1.is_none(), "one copy to write");
+    drop(fs);
+    let mut fs = d.mount_down(id, 0);
+    let p = drive(&mut fs, &mut d, |x| x.debug_block_copies(f)).unwrap()[0];
+    assert!(p.is_stale(1), "{p:?}");
+}
+
+/// Write intents close two write epochs after their last use, and only with a
+/// commit in between: until it, they alone tell of the stale bits set.
+#[test]
+fn intents_close_after_a_commit_only() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let (_, mut fs, f, dd) = two_copies(&mut d);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    fs.intent_rotate();
+    fs.set_down_disks([dd].into_iter().collect());
+    d.down = vec![dd];
+    overwrite(&mut fs, &mut d, f, 0, 7);
+    let open = fs.intent_stats().0;
+    assert!(open > 0);
+    let e = fs.intent_rotate();
+    assert_eq!(fs.intent_rotate(), e);
+    assert_eq!(fs.intent_stats().0, open);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    assert_eq!(fs.intent_rotate(), e + 1);
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    fs.intent_rotate();
+    assert_eq!(fs.intent_stats().0, 0);
+}
+
+/// A commit's home writes miss a disk that went down since it was built. The
+/// journal must tell of them until they are listed (LISTED_FIRST): neither a
+/// checkpoint nor a group for a new write intent may come first.
+#[test]
+fn the_journal_keeps_a_commit_until_its_misses_are_listed() {
+    use tess_core::fs::bmap::Create;
+    for checkpoint in [true, false] {
+        let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+        let (id, mut fs, f, _) = two_copies(&mut d);
+        let dir = create(&mut fs, &mut d, ROOT, "d", mode::S_IFDIR | 0o755).unwrap();
+        for i in 0..40 {
+            create(
+                &mut fs,
+                &mut d,
+                dir,
+                &format!("a-longer-name-{i}"),
+                mode::S_IFREG,
+            )
+            .unwrap();
+        }
+        drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+        drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+        create(&mut fs, &mut d, dir, "last", mode::S_IFREG).unwrap();
+        fs.sync().unwrap();
+        // The commit's writes are queued: the disk of a copy of the
+        // directory's block goes down now.
+        let ios = take_ios(&mut fs);
+        let dd = ios
+            .iter()
+            .find_map(|io| match io {
+                IoReq::Write { data, alt, .. }
+                    if tess_format::block::peek(data).is_some_and(|p| p.owner_ino == dir) =>
+                {
+                    alt.iter()
+                        .next()
+                        .map(|l| tess_core::fs::split_disk(l.disk).0)
+                }
+                _ => None,
+            })
+            .expect("a write of the directory's block");
+        d.down = vec![dd];
+        for io in ios {
+            if let IoReq::Write { loc, data, alt } = &io {
+                for c in core::iter::once(loc).chain(alt.iter()) {
+                    if tess_core::fs::split_disk(c.disk).0 == dd {
+                        fs.missed_copy(*c, data.len() as u64);
+                    }
+                }
+            }
+            assert!(d.exec(io).is_none());
+        }
+        fs.set_down_disks([dd].into_iter().collect());
+        for _ in 0..20 {
+            let r = if checkpoint {
+                fs.checkpoint()
+            } else {
+                fs.map_copies(f, 0, Create::Data).map(|_| ())
+            };
+            pump_missing(&mut fs, &mut d);
+            match r {
+                Err(FsError::Need) => {}
+                r => {
+                    r.unwrap();
+                    break;
+                }
+            }
+        }
+        drop(fs);
+        let scope = recover_then_scope(&mut d, id, dd);
+        assert!(
+            scope.as_ref().is_none_or(|s| s.contains(&dir)),
+            "checkpoint {checkpoint}: {dir} not in {scope:?}"
+        );
+    }
+}
+
+/// A copy missed a write; another node begins the disk's repair before the
+/// stale bit is committed. The repair rewrites the copy: the mark is void, or
+/// the block would be unreadable once the other disk goes down (MARKS_EXPIRE).
+#[test]
+fn a_mark_from_before_a_repair_is_void() {
+    use tess_proto::types::Mode;
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let (id, mut fs, f, dd) = two_copies(&mut d);
+    let grant = |fs: &mut Fs, d: &mut Disks, op: &mut dyn FnMut(&mut Fs) -> Result<(), FsError>| {
+        loop {
+            match drive(fs, d, &mut *op) {
+                Err(FsError::NeedTok) => {
+                    let (k, _) = fs.want_tok().unwrap();
+                    fs.tok_changed(k, Mode::Xw).unwrap();
+                }
+                r => return r.unwrap(),
+            }
+        }
+    };
+    let barrier = tess_core::fs::barrier_key();
+    fs.set_locking(true);
+    fs.tok_changed(barrier, Mode::Ro).unwrap();
+    grant(&mut fs, &mut d, &mut |x| x.getattr(f).map(|_| ()));
+    d.down = vec![dd];
+    fs.set_down_disks([dd].into_iter().collect());
+    let at = {
+        let p = drive(&mut fs, &mut d, |x| {
+            x.set_locking(false);
+            let r = x.debug_block_copies(f);
+            x.set_locking(true);
+            r
+        })
+        .unwrap()[0];
+        let g = fs.geometry().unwrap();
+        Loc::new(p.addr[1].disk, g.byte_off(p.addr[1]).unwrap())
+    };
+    fs.missed_data(f, 0, at);
+    assert_eq!(fs.pending_misses(), 1);
+    // The barrier does not go before the miss is listed.
+    fs.tok_revoking(barrier);
+    let r = fs.tok_end_revoke(barrier, Mode::Nl);
+    assert_eq!(r, Err(FsError::Inval));
+    // The barrier goes to the node that begins the repair: the miss is
+    // listed, the mark stays in memory.
+    drive(&mut fs, &mut d, |x| x.sync_revoke()).unwrap();
+    assert!(fs.pending_misses() == 0 && fs.has_missed());
+    drive(&mut fs, &mut d, |x| x.checkpoint()).unwrap();
+    fs.tok_end_revoke(barrier, Mode::Nl).unwrap();
+    // Nor is one recorded without it.
+    assert_eq!(fs.miss_begin(), Err(FsError::NeedTok));
+    assert_eq!(fs.want_tok(), Some((barrier, Mode::Ro)));
+    d.down.clear();
+    d.recovering = vec![dd];
+    let mut r = Fs::new(id, 1, 1, 2, r_disks(&d), 64 * MB as usize);
+    r.set_down_disks([dd].into_iter().collect());
+    r.set_recovering_disks([dd].into_iter().collect());
+    drive(&mut r, &mut d, |x| x.mount(now())).unwrap();
+    drive(&mut r, &mut d, |x| x.repair_gen(dd, false)).unwrap();
+    drive(&mut r, &mut d, |x| x.load_repair_scope(dd)).unwrap();
+    assert!(
+        drive(&mut r, &mut d, |x| x.repair_inodes_from(dd, 0, 1000))
+            .unwrap()
+            .contains(&f)
+    );
+    drive(&mut r, &mut d, |x| x.checkpoint()).unwrap();
+    drop(r);
+    fs.set_recovering_disks([dd].into_iter().collect());
+    fs.tok_changed(barrier, Mode::Ro).unwrap();
+    grant(&mut fs, &mut d, &mut |x| x.getattr(f).map(|_| ()));
+    grant(&mut fs, &mut d, &mut |x| x.sync());
+    assert!(!fs.has_missed());
+    fs.set_locking(false);
+    let p = drive(&mut fs, &mut d, |x| x.debug_block_copies(f)).unwrap()[0];
+    assert!(!p.is_stale(1), "{p:?}");
+}
+
+/// A repair begins and ends at a node that has the disk recovering.
+#[test]
+fn a_repair_needs_the_disk_recovering() {
+    let mut d = Disks::new(&[96 * MB, 96 * MB, 96 * MB]);
+    let (_, mut fs, _, dd) = two_copies(&mut d);
+    for down in [false, true] {
+        if down {
+            fs.set_down_disks([dd].into_iter().collect());
+        }
+        let r = drive(&mut fs, &mut d, |x| x.repair_gen(dd, false));
+        assert_eq!(r, Err(FsError::Busy));
+    }
+    let r = drive(&mut fs, &mut d, |x| x.repair_gen(dd, true));
+    assert_eq!(r, Err(FsError::Busy));
+    fs.set_recovering_disks([dd].into_iter().collect());
+    drive(&mut fs, &mut d, |x| x.repair_gen(dd, false)).unwrap();
+    drive(&mut fs, &mut d, |x| x.repair_gen(dd, true)).unwrap();
 }
