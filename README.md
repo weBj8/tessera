@@ -23,11 +23,12 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.8 (`v1.8.5`, crate version `1.8.5`, feature level 16): a working
+Version 1.9 (`v1.9.0`, crate version `1.9.0`, feature level 17): a working
 subset of IBM Storage Scale for Linux hosts and clusters, at or above CephFS on
 the benchmarks. Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`,
 chaos rounds, the pjdfstest POSIX compliance suite, lockdep/KASAN/KCSAN
-verification):
+verification) up to 1.8.5; 1.9.0 has passed the protocol models, their replay
+on the code, the unit tests and the module build, but not yet the VM tests:
 
 - one POSIX file system mounted on every node at once, coherent across
   nodes: data, sizes and monotonic `ctime`, namespace operations (rename, hard
