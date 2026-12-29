@@ -1361,8 +1361,8 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 	}
 }
 
-static void tess_dirop_work(struct work_struct *work);
-static void tess_dirop_batch_work(struct work_struct *work);
+static void dirop_worker(struct work_struct *w);
+static void dirop_batch_worker(struct work_struct *w);
 
 /*
  * Check whether the junction subtree rooted at `root_ino` is actively in use
@@ -1408,8 +1408,8 @@ bool tess_dir_serving(void)
 {
 	struct work_struct *w = current_work();
 
-	return w && (w->func == tess_dirop_work ||
-		     w->func == tess_dirop_batch_work);
+	return w && (w->func == dirop_worker ||
+		     w->func == dirop_batch_worker);
 }
 
 /*
