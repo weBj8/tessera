@@ -9,7 +9,7 @@ nsd_settle kernel/net/call.c:tess_fence_drain 21fa5ea1998fa040
 nsd_settle kernel/net/call.c:wait_nsd_fence 86b10362e2122a18
 nsd_settle kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
 nsd_settle kernel/blk/disk.c:nsd_settle 5a024df705140b0b
-nsd_settle kernel/blk/disk.c:nsd_settle_or_defer 1391672868e8c9af
+nsd_settle kernel/blk/disk.c:nsd_settle_or_defer 78333538dc7baab1
 nsd_settle kernel/main.c:lease_valid 444b2bd619ab52d2
 nsd_settle kernel/main.c:tess_local_io_enter ecb7274489203a7e
 nsd_settle kernel/main.c:tess_lease_self_fence e0dad0a9022a96ff
@@ -51,7 +51,7 @@ queues kernel/net/call.c:tess_queue_serve f89cfacfe4674d54
 queues kernel/net/call.c:tess_queue_serve_fast b2ed2f921b29d9d1
 queues kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
 queues kernel/vfs/super.c:tess_checkpoint_unlocked 65b381b3d714cf24
-queues kernel/net/call.c:tess_recover_work a0bc6e74278dff0e
+queues kernel/net/call.c:tess_recover_work 2508238a7838f9ac
 queues kernel/net/call.c:tess_queue_recover 1d973f61a02eaa5c
 queues kernel/vfs/file.c:wb_group_map d850fcecfe4889ec
 queues kernel/vfs/file.c:wb_group_ship 3086efb07026dcda
@@ -68,14 +68,14 @@ queues kernel/vfs/inode.c:tess_reap_flush bf987269ed938f94
 queues kernel/vfs/file.c:tess_write_space db1a478369cfea0e
 queues kernel/vfs/file.c:tess_write_iter adbfec25561954c6
 queues kernel/vfs/file.c:tess_page_mkwrite 78cca5cb77a9a613
-queues kernel/vfs/file.c:tess_fallocate 26cc41ee03504ce1
+queues kernel/vfs/file.c:tess_fallocate d71575354bae6e1e
 
 inode_reuse kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
 inode_reuse kernel/vfs/tok.c:tess_icached_next 64457b570e453c06
 inode_reuse kernel/vfs/inode.c:drop_freed 5783f5102794db87
 inode_reuse kernel/vfs/inode.c:tess_free_orphan b480e000a126f7b3
 inode_reuse kernel/vfs/inode.c:reap_one bdd07e75985c9f40
-inode_reuse kernel/vfs/inode.c:tess_evict_inode 673359f4ce5bf8a6
+inode_reuse kernel/vfs/inode.c:tess_evict_inode 2ac35c869ef6d5f8
 inode_reuse kernel/vfs/inode.c:drain_evict_ring b4342111636db064
 inode_reuse kernel/vfs/inode.c:match_with_pages f034ca13060ce1e3
 inode_reuse kernel/vfs/file.c:write_batch b9f440dd39e83472
@@ -106,7 +106,7 @@ plock_order kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
 recovery kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
 recovery kernel/net/call.c:tess_report_work 9c59307dabd1f417
 recovery kernel/net/call.c:tess_queue_recover 1d973f61a02eaa5c
-recovery kernel/net/call.c:tess_recover_work a0bc6e74278dff0e
+recovery kernel/net/call.c:tess_recover_work 2508238a7838f9ac
 recovery kernel/net/call.c:recover_once d79d76b89b77ddce
 recovery kernel/net/call.c:tess_recoveries_recheck 65d547c6f4050b97
 recovery kernel/vfs/super.c:tess_withdraw_mark c15d8db20c45d775

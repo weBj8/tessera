@@ -459,13 +459,13 @@ static int max_tokens_set(const char *val, const struct kernel_param *kp)
 	if (cap != 0 && (cap < 1024 || cap > 4194304))
 		return -EINVAL;
 	WRITE_ONCE(max_tokens, cap);
-	if (tm.node && tm.job_wq) {
+	if (tm.node && tm.maint_wq) {
 		struct tess_sb *s;
 
 		mutex_lock(&tm.mounts_lock);
 		list_for_each_entry(s, &tm.mounts, list) {
 			if (READ_ONCE(s->mounted))
-				queue_work(tm.job_wq, &s->reclaim_work);
+				queue_work(tm.maint_wq, &s->reclaim_work);
 		}
 		mutex_unlock(&tm.mounts_lock);
 	}
@@ -510,7 +510,7 @@ static unsigned long tess_tok_shrink_scan(struct shrinker *sh,
 	unsigned long want = sc->nr_to_scan ? sc->nr_to_scan : 256;
 	struct tess_sb *s;
 
-	if (!tm.job_wq || !mutex_trylock(&tm.mounts_lock))
+	if (!tm.maint_wq || !mutex_trylock(&tm.mounts_lock))
 		return SHRINK_STOP;
 	list_for_each_entry(s, &tm.mounts, list) {
 		int c;
@@ -521,11 +521,11 @@ static unsigned long tess_tok_shrink_scan(struct shrinker *sh,
 		if (c > (int)floor) {
 			atomic_add((int)min_t(unsigned long, want, 4096UL),
 				   &s->reclaim_want);
-			queue_work(tm.job_wq, &s->reclaim_work);
+			queue_work(tm.maint_wq, &s->reclaim_work);
 		}
 	}
 	mutex_unlock(&tm.mounts_lock);
-	/* Reclamation performs network/journal I/O asynchronously on job_wq to
+	/* Reclamation performs network/journal I/O asynchronously on maint_wq to
 	 * avoid direct-reclaim lock inversions. */
 	return SHRINK_STOP;
 }
@@ -1136,7 +1136,7 @@ static void tess_prep_work_fn(struct work_struct *w)
  * disk server that already runs the next membership epoch, which this
  * node only installs after the mount requests (tesserad's order).
  * Waiting for the mount lock here held the epoch back until that I/O
- * timed out. Queued on tm.job_wq, never tm.svc_wq: tess_prep_work_fn()
+ * timed out. Queued on tm.maint_wq, never tm.svc_wq: tess_prep_work_fn()
  * runs barrier and metadata transactions whose revokes run on tm.svc_wq.
  */
 void tess_prepare_changed(const void *blob, size_t len)
@@ -1149,7 +1149,7 @@ void tess_prepare_changed(const void *blob, size_t len)
 	INIT_WORK(&pw->work, tess_prep_work_fn);
 	pw->len = len;
 	memcpy(pw->blob, blob, len);
-	queue_work(tm.job_wq, &pw->work);
+	queue_work(tm.maint_wq, &pw->work);
 }
 
 static void tess_svc_hb_fn(struct work_struct *w)
@@ -1372,12 +1372,42 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
-	/* Background mount maintenance (reap, token shrinker, orphan reclaim,
-	 * mount preparation, unsettled NSD settle retries) and block copy jobs:
-	 * WQ_MEM_RECLAIM because the shrinker and low-space writes wait on it. */
-	tm.job_wq = alloc_workqueue("tessera_job",
-				    WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	/* Bounded reclaim-path mount maintenance (reap, shed, token shrinker,
+	 * orphan reclaim, mount preparation): WQ_MEM_RECLAIM, isolated from
+	 * heavy migration jobs and unbounded NSD settle retries. */
+	tm.maint_wq = alloc_workqueue("tessera_maint",
+				      WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!tm.maint_wq) {
+		destroy_workqueue(tm.copy_wq);
+		destroy_workqueue(tm.io_wq);
+		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.dio_wq);
+		destroy_workqueue(tm.ra_wq);
+		destroy_workqueue(tm.dir_wq);
+		svc_wqs_destroy();
+		err = -ENOMEM;
+		goto free_wq;
+	}
+	/* Unbounded unsettled NSD write settle retries (§13.5): isolated so a
+	 * dead/partitioned peer cannot starve copy_wq, maint_wq, or job_wq. */
+	tm.settle_wq = alloc_workqueue("tessera_settle", WQ_UNBOUND, 0);
+	if (!tm.settle_wq) {
+		destroy_workqueue(tm.maint_wq);
+		destroy_workqueue(tm.copy_wq);
+		destroy_workqueue(tm.io_wq);
+		destroy_workqueue(tm.wb_wq);
+		destroy_workqueue(tm.dio_wq);
+		destroy_workqueue(tm.ra_wq);
+		destroy_workqueue(tm.dir_wq);
+		svc_wqs_destroy();
+		err = -ENOMEM;
+		goto free_wq;
+	}
+	/* Block copy jobs: their own queues (§18.2), off the reclaim path. */
+	tm.job_wq = alloc_workqueue("tessera_job", WQ_UNBOUND, 0);
 	if (!tm.job_wq) {
+		destroy_workqueue(tm.settle_wq);
+		destroy_workqueue(tm.maint_wq);
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.io_wq);
 		destroy_workqueue(tm.wb_wq);
@@ -1391,6 +1421,8 @@ static int __init tessera_init(void)
 	err = tess_genl_init();
 	if (err) {
 		destroy_workqueue(tm.job_wq);
+		destroy_workqueue(tm.settle_wq);
+		destroy_workqueue(tm.maint_wq);
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.io_wq);
 		destroy_workqueue(tm.wb_wq);
@@ -1416,6 +1448,8 @@ static int __init tessera_init(void)
 genl_exit:
 	tess_genl_exit();
 	destroy_workqueue(tm.job_wq);
+	destroy_workqueue(tm.settle_wq);
+	destroy_workqueue(tm.maint_wq);
 	destroy_workqueue(tm.copy_wq);
 	destroy_workqueue(tm.io_wq);
 	destroy_workqueue(tm.wb_wq);
@@ -1478,6 +1512,8 @@ static void __exit tessera_exit(void)
 	destroy_workqueue(tm.dio_wq);
 	destroy_workqueue(tm.ra_wq);
 	destroy_workqueue(tm.job_wq);
+	destroy_workqueue(tm.maint_wq);
+	destroy_workqueue(tm.settle_wq);
 	destroy_workqueue(tm.wb_wq);
 	destroy_workqueue(tm.io_wq);
 	destroy_workqueue(tm.copy_wq);

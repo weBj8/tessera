@@ -167,6 +167,8 @@ struct tess_module {
 	 * sleeps on RPC replies, so never on tm.wq. */
 	struct workqueue_struct *io_wq;
 	struct workqueue_struct *copy_wq;	/* a write's other copies */
+	struct workqueue_struct *maint_wq;	/* mount maintenance (reap, shrinker, prep) */
+	struct workqueue_struct *settle_wq;	/* unsettled NSD write retries */
 	struct workqueue_struct *job_wq;	/* files a job moves at once */
 	struct rw_semaphore served_sem;	/* served, n_served */
 	struct tess_served *served;	/* disks served to peers */

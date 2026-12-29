@@ -75,26 +75,27 @@ def digest(path, name):
 def by_hand():
     """Works queued without tess_queue(), which asks tess_core::queues."""
     ruled = re.compile(
-        r"(?:queue(?:_delayed)?_work(?:_on)?|mod_delayed_work)\( ?"
-        r"tm\.(wb|io|dir|reap|range|flush|svc|recover|nsd_\w+|job|copy)_wq, ?&([\w.>\]\[-]+)")
+        r"(?:queue(?:_delayed)?_work(?:_on)?|mod_delayed_work)\( ?(?:[^,]+, ?)?"
+        r"tm\.(wb|io|dir|reap|range|flush|svc|recover|nsd_\w+|maint|settle|job|copy)_wq, ?&([\w.>\]\[-]+)")
     # Explicit per-queue allowlist for non-blocking or one-per-mount/internal
     # works outside tess_core::queues:
-    # - svc:  heartbeat increment (waits for nothing).
-    # - io:   periodic sync, alloc report, plock settle (each one per mount).
-    # - job:  mount maintenance (reap, shed, token reclaim, orphan scan,
-    #         mount prepare, unsettled NSD settle retries).
-    # - copy: per-disk flush and secondary replica copy writes.
+    # - svc:    heartbeat increment (waits for nothing).
+    # - io:     periodic sync, alloc report, plock settle (each one per mount).
+    # - maint:  bounded reclaim-path mount maintenance (reap, shed, token
+    #           shrinker, orphan scan, mount prepare).
+    # - settle: unbounded unsettled NSD write settle retries.
+    # - copy:   per-disk flush and secondary replica copy writes.
     own = {
         ("svc", "tm.svc_hb_work"),
         ("io", "s->sync_work"),
         ("io", "s->alloc_work"),
         ("io", "s->plock_work"),
-        ("job", "s->reap_work"),
-        ("job", "s->shed_work"),
-        ("job", "s->reclaim_work"),
-        ("job", "s->orphan_work"),
-        ("job", "pw->work"),
-        ("job", "u->work"),
+        ("maint", "s->reap_work"),
+        ("maint", "s->shed_work"),
+        ("maint", "s->reclaim_work"),
+        ("maint", "s->orphan_work"),
+        ("maint", "pw->work"),
+        ("settle", "u->work"),
         ("copy", "d->flush_work"),
         ("copy", "w[i].work"),
     }

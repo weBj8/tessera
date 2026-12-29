@@ -1462,8 +1462,8 @@ static noinline int ship_rename(struct inode *dir, struct dentry *od,
 /*
  * rename (§11.2). The metadata token in XW makes the whole operation,
  * including the check that a directory is not moved below itself, atomic
- * cluster-wide. A replaced regular file's range token is taken first, as
- * for unlink.
+ * cluster-wide. A replaced regular file's data is left alone until orphan
+ * reaping takes its Range token in XW (§10.4).
  */
 static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 		       struct dentry *od, struct inode *ndir, struct dentry *nd,
@@ -2347,9 +2347,9 @@ void tess_reap_work(struct work_struct *work)
 	wake_up_all(&s->reap_wq);
 
 	if (more && !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))
-		mod_delayed_work(tm.job_wq, &s->reap_work, 0);
+		mod_delayed_work(tm.maint_wq, &s->reap_work, 0);
 	else if (READ_ONCE(s->mounted))
-		mod_delayed_work(tm.job_wq, &s->shed_work, 2 * HZ);
+		mod_delayed_work(tm.maint_wq, &s->shed_work, 2 * HZ);
 }
 
 /*
@@ -2390,7 +2390,7 @@ void tess_reap(struct tess_sb *s, u64 ino, u32 gen, bool reg, bool blocks)
 		min_t(unsigned long, left,
 		      msecs_to_jiffies(TESS_REAP_QUIET_MS));
 	spin_unlock(&s->reap_lock);
-	mod_delayed_work(tm.job_wq, &s->reap_work, delay);
+	mod_delayed_work(tm.maint_wq, &s->reap_work, delay);
 }
 
 /*
@@ -2434,7 +2434,7 @@ static void reap_flush_until(struct tess_sb *s, unsigned long timeout)
 	spin_unlock(&s->reap_lock);
 	if (done)
 		return;
-	mod_delayed_work(tm.job_wq, &s->reap_work, 0);
+	mod_delayed_work(tm.maint_wq, &s->reap_work, 0);
 	if (timeout) {
 		wait_event_timeout(s->reap_wq,
 				   READ_ONCE(s->reap_done) >= target ||
@@ -2575,11 +2575,11 @@ void tess_tok_maybe_reclaim(struct tess_sb *s, int delta)
 		atomic_set(&s->tok_cached, 0);
 		return;
 	}
-	if (delta <= 0 || !READ_ONCE(s->mounted) || !tm.job_wq)
+	if (delta <= 0 || !READ_ONCE(s->mounted) || !tm.maint_wq)
 		return;
 	soft = tess_max_tokens() * 7 / 8;
 	if (cur > (int)soft && (cur & 63) == 0 && !tess_tok_reclaim_paused(s))
-		queue_work(tm.job_wq, &s->reclaim_work);
+		queue_work(tm.maint_wq, &s->reclaim_work);
 }
 
 /* An inode of the number that may have pages: one evicted (I_CLEAR) has
@@ -2753,7 +2753,7 @@ void tess_tok_reclaim_work(struct work_struct *work)
 		atomic_add(want - went, &s->reclaim_want);
 	if (atomic_read(&s->tok_cached) > (int)target) {
 		s->reclaim_active = true;
-		queue_work(tm.job_wq, &s->reclaim_work);
+		queue_work(tm.maint_wq, &s->reclaim_work);
 	}
 }
 
@@ -3172,12 +3172,12 @@ void tess_evict_inode(struct inode *inode)
 			}
 			cnt = s->evict_count;
 			spin_unlock_irqrestore(&s->evict_lock, flags);
-			if (tm.job_wq &&
+			if (tm.maint_wq &&
 			    (cnt >= ARRAY_SIZE(s->evict_ring) / 2 ||
 			     (!tess_tok_reclaim_paused(s) &&
 			      atomic_read(&s->tok_cached) >
 				(int)(tess_max_tokens() * 7 / 8))))
-				queue_work(tm.job_wq, &s->reclaim_work);
+				queue_work(tm.maint_wq, &s->reclaim_work);
 		}
 	}
 	/* `freed`: the metanode that unlinked it frees it (§9.8). */

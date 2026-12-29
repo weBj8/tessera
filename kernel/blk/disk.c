@@ -380,7 +380,7 @@ static void unsettled_work(struct work_struct *w)
 						struct tess_unsettled, work);
 
 	if (nsd_settle(u->server, u->nsd_id, u->xid, u->expels, jiffies)) {
-		queue_delayed_work(tm.job_wq, &u->work, HZ);
+		queue_delayed_work(tm.settle_wq, &u->work, HZ);
 		return;
 	}
 	tess_write_exit(u->s);
@@ -411,9 +411,9 @@ static int nsd_settle_or_defer(struct tess_sb *s, struct tess_member *m,
 	u->xid = xid;
 	u->expels = expels;
 	atomic_inc(&s->writes);
-	/* Keep off tm.copy_wq so a dead/partitioned peer's settle retries
-	 * never starve healthy replica writes or flushes. */
-	queue_delayed_work(tm.job_wq, &u->work, HZ);
+	/* Dedicated workqueue so a dead/partitioned peer's unbounded settle
+	 * retries never starve copy_wq, maint_wq, or job_wq. */
+	queue_delayed_work(tm.settle_wq, &u->work, HZ);
 	return err;
 }
 

@@ -4705,6 +4705,38 @@ again:
 		err = tess_shift_range(inode, mode, off, len);
 		goto unlock;
 	}
+	if (!(mode & FALLOC_FL_PUNCH_HOLE)) {
+		struct tess_statfs st;
+		u64 need_blks, have_blks;
+
+		last = DIV_ROUND_UP(end, bs);
+		need_blks = last - off / bs;
+		have_blks = inode->i_blocks >> (inode->i_blkbits - 9);
+
+		/*
+		 * Check free space before mutating blocks (including
+		 * FALLOC_FL_ZERO_RANGE punch) so a reap retry never leaves
+		 * partial mutations behind or double-punches across a lock
+		 * drop. Never wait on the orphan reaper while holding
+		 * Range(XW) or inode_lock (§9.5, §10.4).
+		 */
+		tess_lock(s);
+		err = tess_fs_statfs(s->fs, &st);
+		tess_unlock(s);
+		if (!err && need_blks > st.free_blocks + have_blks) {
+			if (tess_reap_unpin(tess_reap_pending(s), reaped)) {
+				filemap_invalidate_unlock(mapping);
+				inode_unlock(inode);
+				tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+				tess_reap_flush(s);
+				reaped = true;
+				goto again;
+			}
+			err = -ENOSPC;
+		}
+		if (err)
+			goto unlock;
+	}
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
 		err = filemap_write_and_wait_range(mapping, off, end - 1);
 		for (pos = off; !err && pos < end; pos = next) {
@@ -4720,38 +4752,6 @@ again:
 			tess_extcache_invalidate(inode);
 		}
 		truncate_pagecache_range(inode, off, end - 1);
-	}
-	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
-		struct tess_statfs st;
-		u64 need_blks, have_blks;
-
-		last = DIV_ROUND_UP(end, bs);
-		need_blks = last - off / bs;
-		have_blks = inode->i_blocks >> (inode->i_blkbits - 9);
-
-		/*
-		 * More than the free space plus what the file already has:
-		 * ENOSPC now instead of after allocating (and then freeing)
-		 * everything that is free. Flush pending orphans only when
-		 * free space is actually short so normal fallocate never
-		 * stalls behind a bulk unlink.
-		 */
-		tess_lock(s);
-		err = tess_fs_statfs(s->fs, &st);
-		tess_unlock(s);
-		if (!err && need_blks > st.free_blocks + have_blks) {
-			/* Never wait on the orphan reaper while holding
-			 * Range(XW) or inode_lock (§9.5, §10.4). */
-			if (tess_reap_unpin(tess_reap_pending(s), reaped)) {
-				filemap_invalidate_unlock(mapping);
-				inode_unlock(inode);
-				tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
-				tess_reap_flush(s);
-				reaped = true;
-				goto again;
-			}
-			err = -ENOSPC;
-		}
 	}
 	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE)) {
 		for (b = off / bs; !err && b < last; b += n) {

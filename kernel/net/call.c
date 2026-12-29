@@ -1737,7 +1737,7 @@ done:
 		struct tess_sb *s = tess_mount_get(r->fs_id);
 
 		if (s) {
-			queue_work(tm.job_wq, &s->orphan_work);
+			queue_work(tm.maint_wq, &s->orphan_work);
 			tess_mount_put(s);
 		}
 	}
