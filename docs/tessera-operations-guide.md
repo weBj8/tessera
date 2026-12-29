@@ -801,6 +801,27 @@ A node whose module was reloaded joins under a new incarnation (`tess node
 list`): the others replay what its journal still had before they hand out
 its tokens. Restarting only `tesserad` changes nothing.
 
+Behavior before committing feature level 17 (for example while soaking at
+feature level 16):
+
+- **All nodes on 1.9.0 or later (below feature level 17):** reloading or
+  rebooting a node already claims a new incarnation via a whole-document
+  configuration CAS change, so NSD view-drain fencing and token/journal
+  recovery run normally. Compared to feature level 17, concurrent joins
+  contend on configuration CAS (retrying after `CLAIM_RETRY`), a daemon
+  restart between claiming and pushing the view claims an extra incarnation,
+  and views carry no peer boot ids (`0`) so transport-level fencing of a
+  duplicate host sharing the same node identity requires feature level 17.
+- **Mixed-version window with any node on 1.8.5 or earlier:** an older node
+  that reloads or reboots faster than `failure_ms` rejoins under the same
+  incarnation without advancing `view_epoch`, bypassing NSD view-drain fencing
+  and relying on opportunistic peer reconnect detection (which can miss or
+  asymmetrically freeze recovery if a manager had no prior connection to it).
+  Always cleanly `umount` every Tessera file system on a `<= 1.8.5` node
+  before unloading its module or rebooting it; if a `<= 1.8.5` node crashes
+  uncleanly, keep it offline past `failure_ms` so the cluster declares it
+  failed and replays its journal before it rejoins.
+
 Each `tesserad` reports its version and feature level when it starts. When
 every node runs the new build:
 
@@ -808,6 +829,11 @@ every node runs the new build:
 tess upgrade status        # committed level and what each node reported
 tess upgrade commit        # raise the committed level; nodes with older builds can't join afterwards
 ```
+
+Raising a live cluster to feature level 17 causes each online node to record
+its running module's boot id (`Claim::Record`) via `JobCmd::Join`, issuing
+one non-disruptive `view_epoch` advance per online node without raising
+incarnations or interrupting active mounts.
 
 ## 15. Monitoring
 
