@@ -117,7 +117,7 @@ void tess_unlock(struct tess_sb *s)
 	 * commit it under the lock. */
 	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
 	    tess_fs_commit_due(s->fs))
-		queue_work(tm.io_wq, &s->commit_work);
+		tess_queue(TESS_WORK_COMMIT, &s->commit_work);
 	if (s->fs && !READ_ONCE(s->alloc_running) && READ_ONCE(s->mounted) &&
 	    tess_fs_alloc_urgent(s->fs))
 		mod_delayed_work(tm.io_wq, &s->alloc_work, 0);
@@ -143,7 +143,7 @@ void tess_rd_unlock(struct tess_sb *s, unsigned int nofs)
 {
 	if (s->fs && !READ_ONCE(s->committing) && READ_ONCE(s->mounted) &&
 	    tess_fs_commit_due(s->fs))
-		queue_work(tm.io_wq, &s->commit_work);
+		tess_queue(TESS_WORK_COMMIT, &s->commit_work);
 	if (s->fs && !READ_ONCE(s->alloc_running) && READ_ONCE(s->mounted) &&
 	    tess_fs_alloc_urgent(s->fs))
 		mod_delayed_work(tm.io_wq, &s->alloc_work, 0);
@@ -2315,7 +2315,11 @@ static int disk_flush(struct tess_sb *s, u32 disk)
  */
 int tess_commit_wait(struct tess_sb *s)
 {
-	if (!READ_ONCE(s->committing) && !READ_ONCE(s->commit_starter)) {
+	struct task_struct *starter = READ_ONCE(s->commit_starter);
+	u32 step = tess_room_step(READ_ONCE(s->committing), starter != NULL,
+				  starter == current);
+
+	if (step == TESS_ROOM_COMMIT) {
 		/* Its I/O runs without the lock, which holds the caller's
 		 * NOFS scope (tess_lock): a scope of its own. */
 		unsigned int nofs = memalloc_nofs_save();
@@ -2329,12 +2333,14 @@ int tess_commit_wait(struct tess_sb *s)
 		return err < 0 ? err : 0;
 	}
 	tess_unlock(s);
-	if (READ_ONCE(s->commit_starter) == current)
-		wait_event(s->commit_wq, !READ_ONCE(s->committing));
+	if (step == TESS_ROOM_WAIT)
+		tess_wait_event(TESS_WORK_LOG, s->commit_wq,
+				!READ_ONCE(s->committing));
 	else
-		wait_event(s->commit_wq,
-			   !READ_ONCE(s->committing) &&
-			   !READ_ONCE(s->commit_starter));
+		tess_wait_event(starter ? TESS_WORK_COMMIT : TESS_WORK_LOG,
+				s->commit_wq,
+				!READ_ONCE(s->committing) &&
+				!READ_ONCE(s->commit_starter));
 	tess_lock(s);
 	return 0;
 }
@@ -2346,9 +2352,11 @@ int tess_data_drain(struct tess_sb *s)
 	tess_unlock(s);
 	/* The pieces are written home by workers that need nothing held
 	 * here but the mount lock (tess_piece_home). */
+	tess_waits(TESS_WORK_PIECE);
 	wait_event_timeout(s->data_wq,
-			   atomic_read(&s->data_retires) != seen ||
-			   !atomic_read(&s->data_pending), HZ);
+			   tess_drained(seen, atomic_read(&s->data_retires),
+					atomic_read(&s->data_pending)), HZ);
+	tess_goes(TESS_WORK_PIECE);
 	tess_lock(s);
 	return 0;
 }

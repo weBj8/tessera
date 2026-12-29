@@ -25,6 +25,7 @@ pub mod fs;
 #[cfg(target_os = "none")]
 mod kernel;
 pub mod mount;
+pub mod queues;
 pub mod retry;
 pub mod reuse;
 pub mod revoke;

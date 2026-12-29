@@ -57,7 +57,10 @@ modinfo -F version tessera            # the release the module was built from
 
 The DKMS build needs the kernel's headers (`linux-headers` for the stock
 kernel) and a Rust toolchain on the node (the module links Rust code built
-with the kernel's flags). Options for `tesserad` go in
+with the kernel's flags): the version the packages were built with, which
+`/usr/src/tessera-VERSION/RUST-TOOLCHAIN` names. Another one may fail to build
+the standard library from the vendored crates; compare `rustc --version` on
+every node before installing. Options for `tesserad` go in
 `/etc/default/tesserad`. These packages provide only the systemd service;
 OpenRC uses the development-build installer below. Use one installation
 method or the other on a node, not both.

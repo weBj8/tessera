@@ -844,6 +844,136 @@
 #define TESS_FAIL_TELL 4
 
 /**
+ * Map a group of blocks for writeback.
+ */
+#define TESS_WORK_MAP 1
+
+/**
+ * Write mapped blocks, or part of one.
+ */
+#define TESS_WORK_BLOCK 2
+
+/**
+ * Write a piece of the write cache home.
+ */
+#define TESS_WORK_PIECE 3
+
+/**
+ * Mark groups written.
+ */
+#define TESS_WORK_MARK 4
+
+/**
+ * Commit: get the group ready, then `TESS_WORK_LOG`.
+ */
+#define TESS_WORK_COMMIT 5
+
+/**
+ * An operation of another node.
+ */
+#define TESS_WORK_OP 6
+
+/**
+ * Free a file for another node.
+ */
+#define TESS_WORK_REAP 7
+
+/**
+ * Give up bytes of a file.
+ */
+#define TESS_WORK_REVOKE_RANGE 8
+
+/**
+ * Give up a metadata token but the barrier.
+ */
+#define TESS_WORK_REVOKE_META 9
+
+/**
+ * Flush a disk for another node, tell its size, or how a write ended.
+ */
+#define TESS_WORK_FLUSH 10
+
+/**
+ * A small NSD request.
+ */
+#define TESS_WORK_NSD_SMALL 11
+
+/**
+ * A large NSD request.
+ */
+#define TESS_WORK_NSD_LARGE 12
+
+/**
+ * Everything else served.
+ */
+#define TESS_WORK_SERVICE 13
+
+/**
+ * Replay a failed node's journal.
+ */
+#define TESS_WORK_RECOVER 14
+
+/**
+ * Give up the barrier.
+ */
+#define TESS_WORK_REVOKE_BARRIER 15
+
+/**
+ * The writes and flushes of a commit, by whoever began it.
+ */
+#define TESS_WORK_LOG 16
+
+#define TESS_QUEUE_WRITEBACK 1
+
+#define TESS_QUEUE_IO 2
+
+#define TESS_QUEUE_OP 3
+
+#define TESS_QUEUE_REAP 4
+
+#define TESS_QUEUE_RANGE 5
+
+#define TESS_QUEUE_SERVICE 6
+
+#define TESS_QUEUE_FLUSH 7
+
+#define TESS_QUEUE_NSD_SMALL 8
+
+#define TESS_QUEUE_NSD_LARGE 9
+
+#define TESS_QUEUE_RECOVERY 10
+
+/**
+ * Leave the worker, look again after the next commit.
+ */
+#define TESS_PIECE_LEAVE 0
+
+/**
+ * Write it home.
+ */
+#define TESS_PIECE_HOME 1
+
+/**
+ * The mount failed.
+ */
+#define TESS_PIECE_LOST 2
+
+/**
+ * Commit.
+ */
+#define TESS_ROOM_COMMIT 0
+
+/**
+ * Wait until no commit runs.
+ */
+#define TESS_ROOM_WAIT 1
+
+/**
+ * Wait until no commit runs and nobody is about to start one.
+ */
+#define TESS_ROOM_WAIT_STARTER 2
+
+/**
  * It was freed: drop its pages unwritten and mark it dead.
  */
 #define TESS_VISIT_DISCARD 0
@@ -6456,6 +6586,61 @@ uint8_t tess_commit_covers(uint8_t full,
                            uint8_t missed,
                            int64_t committed,
                            int64_t mine);
+
+/**
+ * The queue (`TESS_QUEUE_*`) of a work (`TESS_WORK_*`).
+ */
+uint32_t tess_queue_of(uint32_t work);
+
+/**
+ * Workers of a queue; 0: the kernel's default.
+ */
+uint32_t tess_queue_workers(uint32_t q);
+
+/**
+ * The work of an operation another node sent (`TESS_DIROP_*`).
+ */
+uint32_t tess_work_of_op(uint32_t op);
+
+/**
+ * The work of a disk request of `size` bytes (`TESS_SERVE_*`).
+ */
+uint32_t tess_work_of_serve(uint32_t op, uint64_t size);
+
+/**
+ * The work of a revoke of a key (`TESS_KEY_*`).
+ */
+uint32_t tess_work_of_revoke(uint32_t key_type);
+
+/**
+ * Whether a group is mapped by a worker: `ships` if the file's metanode may.
+ */
+uint8_t tess_wb_map_apart(uint8_t ships);
+
+/**
+ * Whether who wrote the last blocks of a group ends it (`ends_here`).
+ */
+uint8_t tess_wb_ends_here(uint8_t failed, uint8_t shipped, uint8_t unwritten);
+
+/**
+ * What a piece's work does: `durable` as of `tess_fs_piece_durable`.
+ */
+uint32_t tess_piece_step(int32_t durable);
+
+/**
+ * What an operation does that needs a commit (`tess_core::queues::room`).
+ */
+uint32_t tess_room_step(uint8_t committing, uint8_t starter, uint8_t mine);
+
+/**
+ * Whether a commit waits for the one that runs.
+ */
+uint8_t tess_commit_waits(uint8_t committing, uint8_t mine);
+
+/**
+ * Whether an operation that needs pieces home looks again.
+ */
+uint8_t tess_drained(uint32_t seen, uint32_t now, uint32_t pending);
 
 /**
  * Whether what ended with `err` (a negated errno) may succeed when made

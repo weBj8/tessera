@@ -19,6 +19,9 @@
 
 #include "tessera.h"
 
+#define CREATE_TRACE_POINTS
+#include "trace.h"
+
 struct tess_module tm;
 struct tess_timing_policy tess_tp;
 
@@ -1167,15 +1170,44 @@ static void tess_tick(struct work_struct *w)
 }
 
 
+struct workqueue_struct *tess_wq(u32 work)
+{
+	switch (tess_queue_of(work)) {
+	case TESS_QUEUE_WRITEBACK:
+		return tm.wb_wq;
+	case TESS_QUEUE_IO:
+		return tm.io_wq;
+	case TESS_QUEUE_OP:
+		return tm.dir_wq;
+	case TESS_QUEUE_REAP:
+		return tm.reap_wq;
+	case TESS_QUEUE_RANGE:
+		return tm.range_wq;
+	case TESS_QUEUE_FLUSH:
+		return tm.flush_wq;
+	case TESS_QUEUE_NSD_SMALL:
+		return tm.nsd_small_wq;
+	case TESS_QUEUE_NSD_LARGE:
+		return tm.nsd_large_wq;
+	case TESS_QUEUE_RECOVERY:
+		return tm.recover_wq;
+	default:
+		return tm.svc_wq;
+	}
+}
+
 /* The serving queues (any of them may be NULL). */
 static void svc_wqs_destroy(void)
 {
-	if (tm.nsd_large_wq)
-		destroy_workqueue(tm.nsd_large_wq);
-	if (tm.nsd_small_wq)
-		destroy_workqueue(tm.nsd_small_wq);
-	if (tm.svc_wq)
-		destroy_workqueue(tm.svc_wq);
+	struct workqueue_struct *wqs[] = {
+		tm.recover_wq, tm.reap_wq, tm.range_wq, tm.nsd_large_wq,
+		tm.nsd_small_wq, tm.flush_wq, tm.svc_wq,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(wqs); i++)
+		if (wqs[i])
+			destroy_workqueue(wqs[i]);
 	/* No request is served any more (tessera_exit). */
 	tess_serving_free(tm.serving);
 	tm.serving = NULL;
@@ -1246,23 +1278,39 @@ static int __init tessera_init(void)
 	/* Serving and revokes sleep on disks and mounts: never on tm.wq,
 	 * which must keep delivering replies. */
 	tm.svc_wq = alloc_workqueue("tessera_svc",
-				    WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 0);
+				    WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI,
+				    tess_queue_workers(TESS_QUEUE_SERVICE));
+	/* Apart from what they wait for, or what waits for them (§11.10). */
+	tm.range_wq = alloc_workqueue("tessera_range",
+				      WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI,
+				      tess_queue_workers(TESS_QUEUE_RANGE));
+	tm.flush_wq = alloc_workqueue("tessera_flush",
+				      WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI,
+				      tess_queue_workers(TESS_QUEUE_FLUSH));
+	tm.reap_wq = alloc_workqueue("tessera_reap",
+				     WQ_MEM_RECLAIM | WQ_UNBOUND,
+				     tess_queue_workers(TESS_QUEUE_REAP));
+	tm.recover_wq = alloc_workqueue("tessera_recover",
+					WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI,
+					tess_queue_workers(TESS_QUEUE_RECOVERY));
 	/* NSD reads and writes served, apart from revokes (GPFS
 	 * nsdMultiQueue): small ones with more threads than large ones. */
 	tm.nsd_small_wq = alloc_workqueue("tessera_nsd_s",
 					  WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI,
-					  TESS_NSD_SMALL_THREADS);
+					  tess_queue_workers(TESS_QUEUE_NSD_SMALL));
 	tm.nsd_large_wq = alloc_workqueue("tessera_nsd_l",
 					  WQ_MEM_RECLAIM | WQ_UNBOUND,
-					  TESS_NSD_LARGE_THREADS);
-	if (!tm.svc_wq || !tm.nsd_small_wq || !tm.nsd_large_wq) {
+					  tess_queue_workers(TESS_QUEUE_NSD_LARGE));
+	if (!tm.svc_wq || !tm.range_wq || !tm.flush_wq || !tm.reap_wq ||
+	    !tm.recover_wq || !tm.nsd_small_wq || !tm.nsd_large_wq) {
 		svc_wqs_destroy();
 		err = -ENOMEM;
 		goto free_wq;
 	}
 	/* Shipped namespace operations (§9.8) wait for tokens: their
 	 * revokes run on svc_wq. */
-	tm.dir_wq = alloc_workqueue("tessera_dir", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	tm.dir_wq = alloc_workqueue("tessera_dir", WQ_MEM_RECLAIM | WQ_UNBOUND,
+				    tess_queue_workers(TESS_QUEUE_OP));
 	if (!tm.dir_wq) {
 		svc_wqs_destroy();
 		err = -ENOMEM;
@@ -1288,7 +1336,7 @@ static int __init tessera_init(void)
 	}
 	/* Writeback batches: in the reclaim path, never waiting on tm.wq. */
 	tm.wb_wq = alloc_workqueue("tessera_wb", WQ_MEM_RECLAIM | WQ_UNBOUND,
-				   TESS_WB_THREADS);
+				   tess_queue_workers(TESS_QUEUE_WRITEBACK));
 	if (!tm.wb_wq) {
 		destroy_workqueue(tm.dio_wq);
 		destroy_workqueue(tm.ra_wq);
@@ -1299,7 +1347,8 @@ static int __init tessera_init(void)
 	}
 	/* Mount background I/O (commits, ioends, periodic sync, alloc): sleeps
 	 * on RPC replies, so kept off tm.wq and above copy_wq in the DAG. */
-	tm.io_wq = alloc_workqueue("tessera_io", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	tm.io_wq = alloc_workqueue("tessera_io", WQ_MEM_RECLAIM | WQ_UNBOUND,
+				   tess_queue_workers(TESS_QUEUE_IO));
 	if (!tm.io_wq) {
 		destroy_workqueue(tm.wb_wq);
 		destroy_workqueue(tm.dio_wq);
@@ -1412,10 +1461,14 @@ static void __exit tessera_exit(void)
 	synchronize_rcu();
 	flush_workqueue(tm.wq);
 	/* Requests still queued answer to a node that is shutting down. */
+	drain_workqueue(tm.recover_wq);
+	drain_workqueue(tm.reap_wq);
 	drain_workqueue(tm.dir_wq);
 	destroy_workqueue(tm.dir_wq);
+	drain_workqueue(tm.range_wq);
 	drain_workqueue(tm.nsd_small_wq);
 	drain_workqueue(tm.nsd_large_wq);
+	drain_workqueue(tm.flush_wq);
 	drain_workqueue(tm.svc_wq);
 	svc_wqs_destroy();
 	destroy_workqueue(tm.dio_wq);

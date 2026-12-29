@@ -38,6 +38,7 @@
 # hardware instead of the whole host, and three nodes have three times as
 # much: tess3/tess1 then measures how tessera scales (3.00 is linear).
 set -euo pipefail
+export WORK_TRACE=0 # nothing recorded while it measures
 
 HOST=${TESS_HOST:-root@10.4.0.5}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)

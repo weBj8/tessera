@@ -57,7 +57,11 @@ $(obj)/libtess_kabi.a: $(TESS_TARGET_DEP) FORCE
 	$(Q)cd $(src)/.. && RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(TESS_RUSTFLAGS)" \
 		cargo build --release --quiet -p tess-kabi \
 		-Zbuild-std=core,alloc -Zjson-target-spec --target $(TESS_TARGET) \
-		--target-dir $(TESS_CARGO_TARGET)
+		--target-dir $(TESS_CARGO_TARGET) || { \
+		want=$$(cat RUST-TOOLCHAIN 2>/dev/null); have=$$(rustc --version); \
+		test -z "$$want" || test "$$want" = "$$have" || \
+			echo "tessera: this source was packaged with '$$want', the node has '$$have': install that version of Rust (with rust-src)" >&2; \
+		false; }
 	$(Q)cp $(TESS_CARGO_TARGET)/target/release/libtess_kabi.a $@
 
 # Pull in only what the exported entry points need: every tess_* function

@@ -67,8 +67,8 @@ exhaust_writeback() { verify writeback step 8879; }
 exhaust_repair() {
 	verify repair step 8883 repairDataCrash && verify repair step 8883 repairMetaCrash
 }
-# What writeback waits for on two nodes: 26 million states.
-exhaust_queues() { verify queues step 8880; }
+# What works wait for on two nodes, files freed for one of them.
+exhaust_queues() { verify queues stepFew 8880; }
 # The models turn on the rules they name: with these switched off, INVARIANT
 # has to break.
 broken() { # SPEC[:MODULE] INVARIANT PORT RULE...
@@ -98,7 +98,7 @@ rules() {
 	done
 	broken writeback live $port COUNT_LATE SUBMIT_FIRST &
 	pids+=($!)
-	for rule in PIECE_OFF REAPS_LEAVE_ONE; do
+	for rule in PIECE_OFF REAPS_APART RANGES_APART FLUSHES_APART; do
 		port=$((port + 1))
 		broken queues live $port $rule &
 		pids+=($!)
@@ -115,6 +115,7 @@ rules() {
 # named. The last two are of three nodes, none failing.
 exhaust_long() {
 	verify handover stepFew 8873 && verify nsd_settle step 8878 &&
+		verify queues step 8885 &&
 		verify repair step 8884 repairDataThree && verify repair step 8884 repairMetaThree
 }
 replay() {

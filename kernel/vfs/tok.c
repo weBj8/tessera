@@ -1845,8 +1845,10 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			switch (act.step) {
 			case TESS_REV_DRAIN_MISSED:
 				tess_revoke_at(q, "draining missed-copy marks");
-				queue_work(tm.io_wq, &s->commit_work);
+				tess_queue(TESS_WORK_COMMIT, &s->commit_work);
+				tess_waits(TESS_WORK_COMMIT);
 				flush_work(&s->commit_work);
+				tess_goes(TESS_WORK_COMMIT);
 				break;
 			case TESS_REV_BEGIN:
 				tess_revoke_at(q, "waiting for meta_rwsem or the token's users");
@@ -1858,9 +1860,9 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			case TESS_REV_RETRY_WAIT_COMMIT:
 				tess_revoke_at(q, "waiting for in-flight commit");
 				tess_unlock(s);
-				wait_event(s->jnl_wq,
-					   !READ_ONCE(s->committing) ||
-					   READ_ONCE(s->expelled));
+				tess_wait_event(TESS_WORK_LOG, s->jnl_wq,
+						!READ_ONCE(s->committing) ||
+						READ_ONCE(s->expelled));
 				tess_lock(s);
 				break;
 			case TESS_REV_CHECKPOINT_KEY: {
@@ -1982,8 +1984,10 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			if (step == TESS_VISIT_WRITE && lo <= hi) {
 				bool stale;
 
+				tess_waits(TESS_WORK_MAP);
 				ie = filemap_write_and_wait_range(
 					inode->i_mapping, lo, hi);
+				tess_goes(TESS_WORK_MAP);
 				if (!ie && (inode_state_read_once(inode) &
 					    (I_DIRTY_ALL | I_SYNC))) {
 					struct writeback_control wbc = {

@@ -68,9 +68,9 @@ static void tess_unw_tail_wait(struct inode *inode, u64 blk)
 
 	if (likely(!atomic_read(&ti->unw_tail_busy)))
 		return;
-	wait_event(s->ioend_wq,
-		   !atomic_read(&ti->unw_tail_busy) ||
-		   READ_ONCE(ti->unw_tail_blk) != blk);
+	tess_wait_event(TESS_WORK_MARK, s->ioend_wq,
+			!atomic_read(&ti->unw_tail_busy) ||
+			READ_ONCE(ti->unw_tail_blk) != blk);
 }
 
 static void tess_unw_tail_wait_any(struct inode *inode)
@@ -80,7 +80,8 @@ static void tess_unw_tail_wait_any(struct inode *inode)
 
 	if (likely(!atomic_read(&ti->unw_tail_busy)))
 		return;
-	wait_event(s->ioend_wq, !atomic_read(&ti->unw_tail_busy));
+	tess_wait_event(TESS_WORK_MARK, s->ioend_wq,
+			!atomic_read(&ti->unw_tail_busy));
 }
 
 static bool tess_unw_tail_try_begin(struct inode *inode, u64 blk)
@@ -382,7 +383,8 @@ static void tess_piece_wait_block(struct inode *inode, u64 blk)
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 
 	if (unlikely(block_has_new_piece(inode, blk)))
-		wait_event(s->data_wq, !block_has_new_piece(inode, blk));
+		tess_wait_event(TESS_WORK_PIECE, s->data_wq,
+				!block_has_new_piece(inode, blk));
 }
 
 static int tess_read_page(struct inode *inode, struct folio *folio)
@@ -919,7 +921,7 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 			spin_lock(&s->ioend_lock);
 			list_add_tail(&te->list, &s->tail_ioends);
 			spin_unlock(&s->ioend_lock);
-			queue_work(tm.io_wq, &s->ioend_work);
+			tess_queue(TESS_WORK_MARK, &s->ioend_work);
 			return 0;
 		}
 	}
@@ -1214,7 +1216,7 @@ static void wb_group_finish(struct tess_wb_group *g, struct inode *inode)
 		if (g->unwritten[i])
 			has_unw = true;
 	}
-	if (has_err || g->meta || !has_unw) {
+	if (tess_wb_ends_here(has_err, g->meta != 0, has_unw)) {
 		wb_group_done(g, inode, 0);
 		return;
 	}
@@ -1232,7 +1234,7 @@ static void wb_group_finish(struct tess_wb_group *g, struct inode *inode)
 	spin_lock(&s->ioend_lock);
 	list_add_tail(&g->ioend, &s->ioends);
 	spin_unlock(&s->ioend_lock);
-	queue_work(tm.io_wq, &s->ioend_work);
+	tess_queue(TESS_WORK_MARK, &s->ioend_work);
 }
 
 static void tess_tail_ioend_done(struct tess_sb *s, struct tess_tail_ioend *te,
@@ -1414,7 +1416,7 @@ static void tess_wb_work_fn(struct work_struct *w)
 				struct tess_wb_work *x = g->works[ww->idx + j];
 
 				x->run = 1;
-				queue_work(tm.wb_wq, &x->work);
+				tess_queue(TESS_WORK_BLOCK, &x->work);
 			}
 		if (atomic_sub_and_test(k, &g->left))
 			wb_group_finish(g, inode);
@@ -1438,6 +1440,8 @@ static void tess_wb_work_fn(struct work_struct *w)
 	wb_done(wb, err);
 }
 
+TESS_WORKER(wb_block_worker, tess_wb_work_fn, TESS_WORK_BLOCK)
+
 static struct tess_wb_work *wb_work(struct inode *inode, struct tess_wb *wb,
 				    struct folio **f, int n)
 {
@@ -1445,7 +1449,7 @@ static struct tess_wb_work *wb_work(struct inode *inode, struct tess_wb *wb,
 
 	if (!ww)
 		return NULL;
-	INIT_WORK(&ww->work, tess_wb_work_fn);
+	INIT_WORK(&ww->work, wb_block_worker);
 	ww->inode = inode;
 	ww->wb = wb;
 	memcpy(ww->f, f, n * sizeof(*f));
@@ -1469,7 +1473,7 @@ static void wb_submit(struct inode *inode, struct tess_wb *wb,
 	}
 	tess_wb_get(wb);
 	atomic_add(count, &wb->s->wb_inflight);
-	queue_work(tm.wb_wq, &ww->work);
+	tess_queue(TESS_WORK_BLOCK, &ww->work);
 }
 
 /* Whether block `b` follows block `a` on the disk of every copy. */
@@ -1619,7 +1623,7 @@ mapped:
 		kfree(loc);
 		/* Each block on its own (maps it, or reports the error). */
 		for (i = 0; i < g->n; i++)
-			queue_work(tm.wb_wq, &g->works[i]->work);
+			tess_queue(TESS_WORK_BLOCK, &g->works[i]->work);
 		kfree(g);
 		return;
 	}
@@ -1645,7 +1649,7 @@ mapped:
 	kfree(loc);
 	for (i = 0; i < g->n; i++)
 		if (g->works[i]->run)
-			queue_work(tm.wb_wq, &g->works[i]->work);
+			tess_queue(TESS_WORK_BLOCK, &g->works[i]->work);
 }
 
 static void wb_group_work(struct work_struct *w)
@@ -1654,6 +1658,8 @@ static void wb_group_work(struct work_struct *w)
 
 	wb_group_map(g->inode, g);
 }
+
+TESS_WORKER(wb_group_worker, wb_group_work, TESS_WORK_MAP)
 
 /*
  * Submit a group; `count` blocks of the mount are out with it. With file
@@ -1671,10 +1677,10 @@ static void wb_group_submit(struct inode *inode, struct tess_wb_group *g,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 
 	atomic_add(count, &s->wb_inflight);
-	if (READ_ONCE(s->file_ship)) {
+	if (tess_wb_map_apart(READ_ONCE(s->file_ship))) {
 		g->inode = inode;
-		INIT_WORK(&g->work, wb_group_work);
-		queue_work(tm.wb_wq, &g->work);
+		INIT_WORK(&g->work, wb_group_worker);
+		tess_queue(TESS_WORK_MAP, &g->work);
 		return;
 	}
 	wb_group_map(inode, g);
@@ -1683,7 +1689,8 @@ static void wb_group_submit(struct inode *inode, struct tess_wb_group *g,
 /* Wait until at most `left` batches of `wb` are in flight. */
 static void wb_wait(struct tess_wb *wb, int left)
 {
-	wait_event(wb->wq, atomic_read(&wb->pending) <= left);
+	tess_wait_event(TESS_WORK_BLOCK, wb->wq,
+			atomic_read(&wb->pending) <= left);
 }
 
 /*
@@ -1724,13 +1731,14 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 			wb_wait(wb, TESS_WB_OUT - 1);
 			continue;
 		case TESS_WB_WAIT_MOUNT:
-			wait_event(s->wb_wq, atomic_read(&s->wb_inflight) <
-						     TESS_WB_OUT);
+			tess_wait_event(TESS_WORK_BLOCK, s->wb_wq,
+					atomic_read(&s->wb_inflight) <
+						TESS_WB_OUT);
 			continue;
 		case TESS_WB_WAIT_MARKS:
-			wait_event(s->ioend_wq,
-				   atomic_read(&s->ioend_blocks) <
-					   TESS_WB_MARKS);
+			tess_wait_event(TESS_WORK_MARK, s->ioend_wq,
+					atomic_read(&s->ioend_blocks) <
+						TESS_WB_MARKS);
 			continue;
 		case TESS_WB_ALONE:
 			wb_submit(inode, wb, f, n, buf, next.count);
@@ -4033,7 +4041,7 @@ static int piece_wake(struct wait_queue_entry *we, unsigned int mode,
 
 	if (atomic_read(&p->s->data_commits) != p->seen) {
 		list_del_init(&we->entry);
-		mod_delayed_work(tm.io_wq, &p->work, 0);
+		tess_queue_in(TESS_WORK_PIECE, &p->work, 0);
 	}
 	return 0;
 }
@@ -4047,6 +4055,7 @@ static void tess_piece_home(struct work_struct *w)
 	u32 k, nf = p->n_folios;
 	struct inode *inode = p->folios[0]->mapping->host;
 	int r, err = 0;
+	u32 step;
 
 	/* No more wake-ups, nor one that came just now: `p` may go. */
 	remove_wait_queue(&s->data_wq, &p->wait);
@@ -4057,22 +4066,25 @@ static void tess_piece_home(struct work_struct *w)
 	tess_lock(s);
 	r = tess_fs_piece_durable(s->fs, p->id);
 	tess_unlock(s);
-	if (!r) {
+	step = tess_piece_step(r);
+	if (step == TESS_PIECE_LEAVE) {
 		/* A failed mount commits nothing any more: look now and then.
 		 * The next run begins after this one, `p` stays till then. */
-		queue_delayed_work(tm.io_wq, &p->work, HZ / 10);
+		trace_tessera_work(TESS_DID_LEAVE, TESS_WORK_PIECE, 0,
+				   (unsigned long)w);
+		tess_queue_in(TESS_WORK_PIECE, &p->work, HZ / 10);
 		add_wait_queue(&s->data_wq, &p->wait);
 		if (atomic_read(&s->data_commits) != p->seen)
-			mod_delayed_work(tm.io_wq, &p->work, 0);
+			tess_queue_in(TESS_WORK_PIECE, &p->work, 0);
 		return;
 	}
-	if (r < 0)
+	if (step == TESS_PIECE_LOST)
 		err = r;	/* the mount failed: the replay writes it */
 	else
 		err = tess_loc_write_piece(s, &p->loc, p->buf, p->len);
 	tess_wr_end(s, p->ep);
 	tess_lock(s);
-	if (err && r > 0) {
+	if (err && step == TESS_PIECE_HOME) {
 		/* Not home: the mount fails, the journal keeps it for the
 		 * replay. */
 		tess_fs_io_error(s->fs);
@@ -4096,6 +4108,8 @@ static void tess_piece_home(struct work_struct *w)
 	for (k = 0; k < nf; k++)
 		folio_end_writeback(folios[k]);
 }
+
+TESS_WORKER(piece_worker, tess_piece_home, TESS_WORK_PIECE)
 
 /*
  * tess_fs_log_data until it is done, without waiting for a token: one the
@@ -4252,10 +4266,10 @@ static bool tess_wc_take(struct inode *inode, struct folio **fv, int nf,
 	}
 	p->s = s;
 	p->buf = buf;		/* back to the pool once home */
-	INIT_DELAYED_WORK(&p->work, tess_piece_home);
+	INIT_DELAYED_WORK(&p->work, piece_worker);
 	init_waitqueue_func_entry(&p->wait, piece_wake);
 	INIT_LIST_HEAD(&p->wait.entry);
-	queue_delayed_work(tm.io_wq, &p->work, 0);
+	tess_queue_in(TESS_WORK_PIECE, &p->work, 0);
 	return true;
 write:
 	/* As writeback would: write_batch ends every folio's writeback. */

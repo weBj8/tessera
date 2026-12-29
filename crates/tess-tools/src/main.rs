@@ -5,6 +5,7 @@
 //! management path (`tess`) drives them during file system creation.
 
 mod io;
+mod trace;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -42,6 +43,16 @@ enum Cmd {
     },
     /// Print the NSD label of a device.
     ShowLabel { dev: PathBuf },
+    /// Check what the module's workers did, as recorded by the trace event
+    /// `tessera:tessera_work` (§11.10): one file per node, a copy of
+    /// `/sys/kernel/tracing/trace`.
+    CheckTrace {
+        #[arg(required = true)]
+        traces: Vec<PathBuf>,
+        /// Seconds a worker may wait at the end of the trace.
+        #[arg(long, default_value_t = 60)]
+        stuck: u64,
+    },
     /// Create a file system over labelled NSDs (disk index = order given).
     Mkfs {
         /// File system name.
@@ -227,6 +238,16 @@ fn run(cli: Cli) -> Res {
             print_label(&l);
         }
         Cmd::ShowLabel { dev } => print_label(&Nsd::open(&dev)?.read_label()?),
+        Cmd::CheckTrace { traces, stuck } => {
+            let mut ok = true;
+            for t in &traces {
+                let open = || std::fs::File::open(t).map(std::io::BufReader::new);
+                ok &= trace::check(&t.display().to_string(), open, stuck)?;
+            }
+            if !ok {
+                return Err("the workers broke the rules, or nothing was recorded".into());
+            }
+        }
         Cmd::Mkfs {
             name,
             disks,

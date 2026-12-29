@@ -130,12 +130,14 @@ static int commit_unlocked_flushed(struct tess_sb *s, bool full,
 	log_stale_recs(s);
 	if (flushed_files)
 		*flushed_files = false;
-	while (READ_ONCE(s->committing) && s->commit_starter != current) {
+	while (tess_commit_waits(READ_ONCE(s->committing),
+				 s->commit_starter == current)) {
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		tess_unlock(s);
-		wait_event(s->jnl_wq,
-			   !READ_ONCE(s->committing) || READ_ONCE(s->expelled));
+		tess_wait_event(TESS_WORK_LOG, s->jnl_wq,
+				!READ_ONCE(s->committing) ||
+				READ_ONCE(s->expelled));
 		tess_lock(s);
 		if (READ_ONCE(s->expelled))
 			return -EIO;
@@ -212,12 +214,14 @@ int tess_checkpoint_unlocked(struct tess_sb *s)
 	struct tess_commit *c = NULL;
 	int err, ioerr;
 
-	while (READ_ONCE(s->committing) && s->commit_starter != current) {
+	while (tess_commit_waits(READ_ONCE(s->committing),
+				 s->commit_starter == current)) {
 		if (READ_ONCE(s->expelled))
 			return -EIO;
 		tess_unlock(s);
-		wait_event(s->jnl_wq,
-			   !READ_ONCE(s->committing) || READ_ONCE(s->expelled));
+		tess_wait_event(TESS_WORK_LOG, s->jnl_wq,
+				!READ_ONCE(s->committing) ||
+				READ_ONCE(s->expelled));
 		tess_lock(s);
 		if (READ_ONCE(s->expelled))
 			return -EIO;
@@ -256,6 +260,9 @@ void tess_commit_work(struct work_struct *w)
 	if (err && !READ_ONCE(s->expelled) && !tess_fs_failed(s->fs))
 		pr_err_ratelimited("tessera: commit failed: %d\n", err);
 }
+
+TESS_WORKER(commit_worker, tess_commit_work, TESS_WORK_COMMIT)
+TESS_WORKER(ioend_worker, tess_ioend_work, TESS_WORK_MARK)
 
 static void tess_sync_work(struct work_struct *w)
 {
@@ -606,11 +613,14 @@ static void tess_put_super(struct super_block *sb)
 	cancel_work_sync(&s->ioend_work);
 	cancel_delayed_work_sync(&s->alloc_work);
 	cancel_delayed_work_sync(&s->withdraw_work);
+	/* For good: a recovery that has the mount may still queue it. */
+	disable_work_sync(&s->orphan_work);
 	/* Prefetch reads hold folios of evicted inodes no longer, but may
 	 * still be finishing. */
 	flush_workqueue(tm.ra_wq);
 	/* Operations shipped here (§9.8) started before `mounted` went
 	 * false end before the last commit; later ones are refused. */
+	flush_workqueue(tm.reap_wq);
 	flush_workqueue(tm.dir_wq);
 	/* Unlinked inodes the last evictions queued are freed now. */
 	tess_reap_flush(s);
@@ -956,13 +966,13 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	spin_lock_init(&s->bufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
-	INIT_WORK(&s->commit_work, tess_commit_work);
+	INIT_WORK(&s->commit_work, commit_worker);
 	init_waitqueue_head(&s->commit_wq);
 	init_waitqueue_head(&s->data_wq);
 	spin_lock_init(&s->ioend_lock);
 	INIT_LIST_HEAD(&s->ioends);
 	INIT_LIST_HEAD(&s->tail_ioends);
-	INIT_WORK(&s->ioend_work, tess_ioend_work);
+	INIT_WORK(&s->ioend_work, ioend_worker);
 	atomic_set(&s->ioend_blocks, 0);
 	atomic_set(&s->wb_inflight, 0);
 	init_waitqueue_head(&s->wb_wq);
@@ -982,6 +992,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&s->reclaim_want, 0);
 	spin_lock_init(&s->evict_lock);
 	INIT_WORK(&s->reclaim_work, tess_tok_reclaim_work);
+	INIT_WORK(&s->orphan_work, tess_orphan_work);
 	s->reclaim_after = jiffies;
 	s->wr_epoch = 1;	/* the core's first write epoch */
 	INIT_DELAYED_WORK(&s->withdraw_work, tess_withdraw_work);
@@ -1316,6 +1327,7 @@ static void tess_kill_sb(struct super_block *sb)
 		cancel_delayed_work_sync(&s->plock_work);
 		cancel_delayed_work_sync(&s->shed_work);
 		cancel_work_sync(&s->reclaim_work);
+		disable_work_sync(&s->orphan_work);
 		tess_leave(s, tess_fs_failed(s->fs), false);
 		tess_sb_free(s);
 	}

@@ -180,13 +180,14 @@ minutes (run it after changing a protocol or the code it models):
   When it fails, compare the model with the change, correct whichever is wrong,
   then run `specs/quint/anchors.py update MODEL`. Never update without that
   comparison. A decision moved to `tess-core` needs no entry: the replay runs it.
+  It also fails if C queues a work of `tess_core::queues` without `tess_queue`.
 - `simulate`: random runs of the model, checking its properties.
 - `exhaust`, `exhaust_handover`, `exhaust_recovery`, `exhaust_nsd_settle`,
   `exhaust_inode_reuse`, `exhaust_plocks`, `exhaust_plock_failures`,
   `exhaust_plock_order`, `exhaust_writeback`, `exhaust_queues`, `exhaust_repair`: every state of
   a small instance, with TLC.
   `exhaust_long` visits larger instances of `handover.qnt`,
-  `nsd_settle.qnt` and `repair.qnt`; it takes many minutes and runs only when named.
+  `nsd_settle.qnt`, `queues.qnt` and `repair.qnt`; it takes many minutes and runs only when named.
 - `rules`: `inode_reuse.qnt`, `writeback.qnt`, `queues.qnt` and `repair.qnt` name the rules
   they rest on as switches; with each switched off, TLC has to find a
   violation.
@@ -209,7 +210,7 @@ minutes (run it after changing a protocol or the code it models):
 | `inode_reuse.qnt` (§9.4, §9.5, §10.4): two nodes and an inode number used three times; pages written back in steps (block looked up, bytes on the disk, marked written) while files are unlinked, freed, made anew, evicted, and tokens revoked or given back | `reuse` (which cached inodes are written, dropped or freed), `TokClient` (evicted inodes' tokens) | A file never shows bytes of another, no write is on its way to a freed block, the last write to a file is on the disk or its writer still holds the token, no open file is freed |
 | `repair.qnt` (§6.4, §12.3, §12.4, §12.4a, §12.7): a data or a metadata block with a copy on each of two disks that go down, miss writes and are repaired; up to three nodes, each learning of a disk's state by itself, one failing | `Fs` on in-memory disks (the data block): which copies a write goes to, stale bits, missed-update lists, write intents, what a repair visits and rewrites, a failed node's journal | Whatever copy a node may read has every write done; no recovery undoes a write that was done; a disk that is up has a copy to read |
 | `writeback.qnt` (§11.4): three writeback passes of one mount on two files, what each gathers, hands out and waits for, blocks partly dirty, groups marked written later | `writeback` (when a pass hands out its group, when it waits, what counts) | The passes never wait for each other for good |
-| `queues.qnt` (§8.6, §9.9, §11.4): what is handed out, on two nodes: workers, maps shipped to the other node, write-cache pieces, commits that need room in the log, requests that wait for a revoke | none: the waits are in `kernel/vfs/file.c`, `kernel/blk/disk.c` and `kernel/vfs/dir.c` | Something under way can always go on |
+| `queues.qnt` (§8.6, §9.9, §11.4, §11.10): works on two nodes with one worker per queue: maps, blocks and marks, operations shipped to the other node, orphans freed for it, revokes of bytes and of metadata tokens, write-cache pieces, commits that need room in the log and a flush at the other node | `queues` (which queue a work goes to, what it may wait for, what a wait does, and the `Watch` that checks the module's own reports) | Something under way can always go on |
 
 The exhaustive check proves nothing about the code, and the replay is a test,
 not a proof: together they show that the design is sound for small instances
@@ -287,6 +288,15 @@ from the host's disks first, which an SSD does not.
 
 A full `all` run takes 25 to 40 minutes. Run a single step while working on
 something: `tests/vm/harness.sh deploy && tests/vm/harness.sh cluster`.
+
+The steps `cluster`, `stress`, `failover`, `slots`, `copies`, `pools`,
+`upgrade` and `chaos` record what the module's workers do (the trace event
+`tessera:tessera_work`, in a trace instance of its own) and end with
+`work_check`: `tess-tools check-trace` holds the last events of every VM
+against the rules of `tess_core::queues` (§11.10), and the step fails if a
+work was on another queue, waited for something the rules do not name, or
+still waits after a minute. The output is `target/vm-logs/work.VM`.
+`WORK_TRACE=0` records nothing (`bench.sh` sets it).
 
 Harness conventions:
 

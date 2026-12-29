@@ -108,6 +108,8 @@ static bool call_del(struct tess_call *c)
 static int call_wait(struct tess_call *c)
 {
 	atomic64_inc(&tm.rpc_calls);
+	if (c->on)
+		tess_waits(c->on);
 	if (!wait_for_completion_timeout(&c->done, c->timeout)) {
 		bool removed = call_del(c);
 
@@ -124,6 +126,8 @@ static int call_wait(struct tess_call *c)
 			tess_call_put(c);
 		wait_for_completion(&c->done);
 	}
+	if (c->on)
+		tess_goes(c->on);
 	if (c->held) {
 		/* The copy of a read reply is made here, not under tm.lock,
 		 * where it would hold up every other reply and request. */
@@ -323,6 +327,7 @@ int tess_nsd_call_async(struct tess_call *c, u32 server, const u8 nsd_id[16],
 	int err;
 
 	call_init(c, read ? buf : NULL, read ? len : 0);
+	c->on = tess_work_of_serve(op, len);
 	c->end = end;
 	c->priv = priv;
 	c->wbuf = write ? buf : NULL;
@@ -486,6 +491,7 @@ int tess_tok_acquire_once(u32 server, const u8 fs_id[16], u32 key_type,
 
 	call_init(&c, NULL, 0);
 	c.timeout = TESS_ACQUIRE_TIMEOUT;
+	c.on = tess_work_of_revoke(key_type);
 	call_add(&c);
 	tess_ctl_lock();
 	/* Required: `want`; desired: from its start on (§9.2). */
@@ -518,6 +524,7 @@ int tess_tok_acquire_with_once(u32 server, const u8 fs_id[16], u32 key_type,
 
 	call_init(&c, NULL, 0);
 	c.timeout = TESS_ACQUIRE_TIMEOUT;
+	c.on = tess_work_of_revoke(key_type);
 	call_add(&c);
 	tess_ctl_lock();
 	err = tess_node_tok_acquire_with(tm.node, c.cookie, server, fs_id,
@@ -580,6 +587,7 @@ static int tok_acquire_ship_once(const u8 fs_id[16], u32 key_type, u64 ino,
 
 	call_init(&c, NULL, 0);
 	c.timeout = TESS_ACQUIRE_TIMEOUT;
+	c.on = tess_work_of_revoke(key_type);
 	call_add(&c);
 	tess_ctl_lock();
 	err = tess_node_tok_acquire_ship(tm.node, c.cookie, 0, fs_id, key_type,
@@ -644,6 +652,7 @@ int tess_dir_call(u32 node, const u8 fs_id[16], const struct tess_dirop *op,
 	int err;
 
 	call_init(&c, buf, sizeof(buf));
+	c.on = tess_work_of_op(op->op);
 	c.var_len = true;
 	call_add(&c);
 	tess_ctl_lock();
@@ -681,6 +690,7 @@ int tess_dir_batch_call(u32 node, const u8 fs_id[16],
 	if (!buf)
 		return -ENOMEM;
 	call_init(&c, buf, cap);
+	c.on = TESS_WORK_OP;
 	c.var_len = true;
 	call_add(&c);
 	tess_ctl_lock();
@@ -724,6 +734,7 @@ int tess_dir_call_locs(u32 node, const u8 fs_id[16],
 	if (!buf)
 		return -ENOMEM;
 	call_init(&c, buf, TESS_FMAP_REPLY_MAX);
+	c.on = tess_work_of_op(op->op);
 	c.var_len = true;
 	call_add(&c);
 	tess_ctl_lock();
@@ -929,6 +940,8 @@ void tess_fence_view(u64 epoch, bool removes)
 	wake_up_all(&tm.serve_wq);
 }
 
+TESS_WORKER(fence_drain_worker, tess_fence_drain_work, TESS_WORK_SERVICE)
+
 /*
  * Drain the NSD requests in flight of `removed[..n_removed]` (of every node
  * if `n_removed` is 0), which a view removed: only then does this server tell
@@ -943,11 +956,11 @@ void tess_fence_drain(const u32 *removed, u32 n_removed)
 		fence_drain(removed, n_removed);
 		return;
 	}
-	INIT_WORK(&d->work, tess_fence_drain_work);
+	INIT_WORK(&d->work, fence_drain_worker);
 	d->n_removed = n_removed;
 	if (n_removed)
 		memcpy(d->removed, removed, n_removed * sizeof(u32));
-	queue_work(tm.svc_wq, &d->work);
+	tess_queue(TESS_WORK_SERVICE, &d->work);
 }
 
 static bool view_is_member(u32 node, u64 *epoch_out)
@@ -1112,8 +1125,13 @@ free_done:
 	kfree(r);
 }
 
-/* NSD requests of at most this many bytes go to the small queue. */
-#define TESS_NSD_SMALL (64 << 10)
+static u32 serve_kind(const struct tess_serve *r)
+{
+	return tess_work_of_serve(r->op, max_t(u64, r->size, r->len));
+}
+
+TESS_WORKER(serve_worker, tess_serve_work,
+	    serve_kind(container_of(w, struct tess_serve, work)))
 
 /* Lockless fast-path NSD serve dispatch (called from conn_rx outside tm.lock). */
 void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
@@ -1121,7 +1139,6 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 			   u8 *data, size_t len, size_t cap)
 {
 	struct tess_serve *r = kzalloc(sizeof(*r), GFP_NOFS);
-	struct workqueue_struct *wq = tm.svc_wq;
 	int err;
 
 	if (!r) {
@@ -1131,7 +1148,7 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 					     NULL, 0, 0, 0);
 		return;
 	}
-	INIT_WORK(&r->work, tess_serve_work);
+	INIT_WORK(&r->work, serve_worker);
 	r->req_epoch = req_epoch;
 	r->from = from;
 	r->xid = xid;
@@ -1155,12 +1172,7 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 		kfree(r);
 		return;
 	}
-	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
-		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
-			     tm.nsd_small_wq : tm.nsd_large_wq;
-	else if (r->op == TESS_SERVE_DISCARD)
-		wq = tm.nsd_large_wq;
-	queue_work(wq, &r->work);
+	tess_queue(serve_kind(r), &r->work);
 }
 
 /*
@@ -1174,7 +1186,6 @@ void tess_queue_serve_fast(u32 from, u64 xid, u64 reply_conn, u64 req_epoch,
 void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 {
 	struct tess_serve *r = kzalloc(sizeof(*r), GFP_NOFS);
-	struct workqueue_struct *wq = tm.svc_wq;
 	size_t wlen = a->len;
 	int err;
 
@@ -1206,7 +1217,7 @@ void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 				      -ENOMEM, NULL, 0, 0, 0);
 		return;
 	}
-	INIT_WORK(&r->work, tess_serve_work);
+	INIT_WORK(&r->work, serve_worker);
 	r->req_epoch = a->seq;
 	r->from = a->from;
 	r->xid = a->xid;
@@ -1224,12 +1235,7 @@ void tess_queue_serve(const struct tess_action *a, struct tess_action_ctx *ctx)
 		kfree(r);
 		return;
 	}
-	if (r->op == TESS_SERVE_READ || r->op == TESS_SERVE_WRITE)
-		wq = max_t(u64, r->size, r->len) <= TESS_NSD_SMALL ?
-			     tm.nsd_small_wq : tm.nsd_large_wq;
-	else if (r->op == TESS_SERVE_DISCARD)
-		wq = tm.nsd_large_wq;
-	queue_work(wq, &r->work);
+	tess_queue(serve_kind(r), &r->work);
 }
 
 /* Whether the device opened as `f` carries the label of `nsd_id`: 0 if so. */
@@ -1466,11 +1472,14 @@ static void tess_revoke_work(struct work_struct *w)
 	revoke_free(r);
 }
 
+TESS_WORKER(revoke_worker, tess_revoke_work,
+	    tess_work_of_revoke(container_of(w, struct tess_revoke, work)->req.key_type))
+
 void tess_queue_revoke(const struct tess_action *a)
 {
 	struct tess_revoke *r = kzalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
 
-	INIT_WORK(&r->work, tess_revoke_work);
+	INIT_WORK(&r->work, revoke_worker);
 	r->req.from = a->from;
 	r->req.xid = a->xid;
 	memcpy(r->req.fs_id, a->fs_id, 16);
@@ -1483,7 +1492,7 @@ void tess_queue_revoke(const struct tess_action *a)
 	INIT_WORK(&r->busy, revoke_busy);
 	timer_setup(&r->watch, revoke_watch, 0);
 	mod_timer(&r->watch, jiffies + TESS_REVOKE_BUSY_EVERY);
-	queue_work(tm.svc_wq, &r->work);
+	tess_queue(tess_work_of_revoke(r->req.key_type), &r->work);
 }
 
 /* ---- recovery of a failed node's journal (§15.1, §8.4) ------------------ */
@@ -1712,29 +1721,32 @@ done:
 	/*
 	 * Files the failed node had open after they were deleted are orphans
 	 * nobody will close: free them now if this node mounts the file
-	 * system (orphans still open elsewhere are skipped).
+	 * system (orphans still open elsewhere are skipped). In the background:
+	 * it takes tokens, some of nodes whose recovery may be queued here.
 	 */
 	if (has_slot) {
 		struct tess_sb *s = tess_mount_get(r->fs_id);
 
 		if (s) {
-			tess_reclaim_orphans(s);
+			queue_work(tm.job_wq, &s->orphan_work);
 			tess_mount_put(s);
 		}
 	}
 	kfree(r);
 }
 
+TESS_WORKER(recover_worker, tess_recover_work, TESS_WORK_RECOVER)
+
 void tess_queue_recover(const struct tess_action *a)
 {
 	struct tess_recover *r = kzalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
 
 	lockdep_assert_held(&tm.lock);
-	INIT_WORK(&r->work, tess_recover_work);
+	INIT_WORK(&r->work, recover_worker);
 	memcpy(r->fs_id, a->fs_id, 16);
 	r->node = a->from;
 	r->rebooted = a->mode != 0;
-	queue_work(tm.svc_wq, &r->work);
+	tess_queue(TESS_WORK_RECOVER, &r->work);
 }
 
 /* ---- token reports for a new token server (§15.2) ------------------------ */
@@ -1772,15 +1784,17 @@ static void tess_report_work(struct work_struct *w)
 	kfree(r);
 }
 
+TESS_WORKER(report_worker, tess_report_work, TESS_WORK_SERVICE)
+
 void tess_queue_report(const struct tess_action *a)
 {
 	struct tess_report *r = kzalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
 
 	lockdep_assert_held(&tm.lock);
-	INIT_WORK(&r->work, tess_report_work);
+	INIT_WORK(&r->work, report_worker);
 	r->from = a->from;
 	r->xid = a->xid;
 	r->cursor = a->off;
 	memcpy(r->fs_id, a->fs_id, 16);
-	queue_work(tm.svc_wq, &r->work);
+	tess_queue(TESS_WORK_SERVICE, &r->work);
 }

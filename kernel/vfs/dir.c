@@ -1603,6 +1603,9 @@ static void tess_dirop_work(struct work_struct *work)
 	kfree(w);
 }
 
+TESS_WORKER(dirop_worker, tess_dirop_work,
+	    tess_work_of_op(container_of(w, struct tess_dir_work, work)->op.op))
+
 void tess_queue_dirop(const struct tess_action *a)
 {
 	struct tess_dir_work *w = kmalloc(sizeof(*w), GFP_NOFS);
@@ -1620,11 +1623,11 @@ void tess_queue_dirop(const struct tess_action *a)
 		tess_node_dir_reply(tm.node, a->from, a->xid, &r);
 		return;
 	}
-	INIT_WORK(&w->work, tess_dirop_work);
+	INIT_WORK(&w->work, dirop_worker);
 	w->from = a->from;
 	w->xid = a->xid;
 	memcpy(w->fs_id, a->fs_id, 16);
-	queue_work(tm.dir_wq, &w->work);
+	tess_queue(tess_work_of_op(w->op.op), &w->work);
 }
 
 struct tess_dir_batch_work {
@@ -1702,6 +1705,8 @@ static void tess_dirop_batch_work(struct work_struct *work)
 	kfree(w);
 }
 
+TESS_WORKER(dirop_batch_worker, tess_dirop_batch_work, TESS_WORK_OP)
+
 void tess_queue_dirop_batch(const struct tess_action *a)
 {
 	struct tess_dir_batch_work *w = kmalloc(sizeof(*w), GFP_NOFS);
@@ -1721,9 +1726,9 @@ void tess_queue_dirop_batch(const struct tess_action *a)
 	}
 	memcpy(w->data, a->data, a->len);
 	w->len = a->len;
-	INIT_WORK(&w->work, tess_dirop_batch_work);
+	INIT_WORK(&w->work, dirop_batch_worker);
 	w->from = a->from;
 	w->xid = a->xid;
 	memcpy(w->fs_id, a->fs_id, 16);
-	queue_work(tm.dir_wq, &w->work);
+	tess_queue(TESS_WORK_OP, &w->work);
 }

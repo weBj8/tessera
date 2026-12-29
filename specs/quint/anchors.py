@@ -72,6 +72,17 @@ def digest(path, name):
     return hashlib.sha256(code.encode()).hexdigest()[:16]
 
 
+def by_hand():
+    """Works queued without tess_queue(), which asks tess_core::queues."""
+    ruled = re.compile(
+        r"queue(?:_delayed)?_work(?:_on)?\( ?tm\.(?:wb|dir|reap|range|flush|svc|nsd_\w+)_wq, ?&([\w.>-]+)")
+    # The daemon's preparation and the heartbeat: neither waits for a work.
+    own = {"pw->work", "tm.svc_hb_work"}
+    return [f"  {p.relative_to(ROOT)}: {m.group(0)}: not queued by tess_queue()"
+            for p in sorted((ROOT / "kernel").rglob("*.c"))
+            for m in ruled.finditer(bare(p.read_text())) if m.group(1) not in own]
+
+
 def main(args):
     lines = FILE.read_text().splitlines()
     models = {p.stem for p in HERE.glob("*.qnt")}
@@ -98,6 +109,9 @@ def main(args):
         bad.append(f"  {m}.qnt: names no code")
     if update:
         FILE.write_text("\n".join(out) + "\n")
+    if hand := by_hand():
+        print("\n".join(hand))
+        return 1
     if bad:
         print("Compare these models with the code, then `anchors.py update MODEL`:")
         print("\n".join(bad))

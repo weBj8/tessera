@@ -32,6 +32,7 @@
 
 #define TESS_KERNEL
 #include "include/tess_kabi.h"
+#include "trace.h"
 
 /* Centralized timing policy populated at module init from tess-core (§9.5). */
 extern struct tess_timing_policy tess_tp;
@@ -144,7 +145,15 @@ struct tess_module {
 	bool stopping;
 	struct tess_call_bucket calls_ht[TESS_CALL_BUCKETS];
 	atomic64_t next_cookie;
-	struct workqueue_struct *svc_wq;	/* revokes, NSD flush and info */
+	/*
+	 * Which work goes where: tess_queue() (tess_core::queues, §11.10). A
+	 * work never waits for one that may be behind it.
+	 */
+	struct workqueue_struct *svc_wq;	/* metadata revokes, fences */
+	struct workqueue_struct *range_wq;	/* revokes of a file's bytes */
+	struct workqueue_struct *flush_wq;	/* disks flushed for others */
+	struct workqueue_struct *reap_wq;	/* files freed for others */
+	struct workqueue_struct *recover_wq;	/* journals replayed */
 	/* NSD reads and writes served (§13.5): small and large apart. */
 	struct workqueue_struct *nsd_small_wq;
 	struct workqueue_struct *nsd_large_wq;
@@ -243,6 +252,7 @@ struct tess_call {
 	u8 *held;
 	size_t held_cap, held_len;
 	unsigned long timeout;		/* jiffies; then cancelled, -ETIMEDOUT */
+	u32 on;				/* TESS_WORK_* the other node does, or 0 */
 };
 
 /* A token revoke from a peer. */
@@ -269,6 +279,59 @@ static inline void tess_revoke_at(struct tess_revoke_req *q, const char *phase)
 }
 
 extern struct tess_module tm;
+
+/* ---- works and their queues (§11.10) ------------------------------------- */
+
+struct workqueue_struct *tess_wq(u32 work);
+
+/* This thread waits for a `work` (TESS_WORK_*), here or on another node. */
+static inline void tess_waits(u32 work)
+{
+	trace_tessera_work(TESS_DID_WAIT, work, 0, 0);
+}
+
+static inline void tess_goes(u32 work)
+{
+	trace_tessera_work(TESS_DID_GO, work, 0, 0);
+}
+
+/* wait_event() for a `work`. */
+#define tess_wait_event(work, wq, cond) do {				\
+	tess_waits(work);						\
+	wait_event(wq, cond);						\
+	tess_goes(work);						\
+} while (0)
+
+/* Queue `w`, a `work`, where it belongs. */
+static inline void tess_queue(u32 work, struct work_struct *w)
+{
+	u64 id = (unsigned long)w;	/* may be gone once queued */
+
+	if (queue_work(tess_wq(work), w))
+		trace_tessera_work(TESS_DID_QUEUE, work, tess_queue_of(work), id);
+}
+
+/* Queue `w`, or bring it forward. */
+static inline void tess_queue_in(u32 work, struct delayed_work *w,
+				 unsigned long delay)
+{
+	u64 id = (unsigned long)&w->work;
+
+	if (!mod_delayed_work(tess_wq(work), w, delay))
+		trace_tessera_work(TESS_DID_QUEUE, work, tess_queue_of(work), id);
+}
+
+/* The work function `fn`: `run`, reported as a `kind` (of `w`). */
+#define TESS_WORKER(fn, run, kind)					\
+static void fn(struct work_struct *w)					\
+{									\
+	u64 id = (unsigned long)w;					\
+	u32 k = (kind);							\
+									\
+	trace_tessera_work(TESS_DID_START, k, 0, id);			\
+	run(w);								\
+	trace_tessera_work(TESS_DID_END, k, 0, id);			\
+}
 
 /* main.c */
 extern ulong tess_trace_tok_ino;
@@ -478,11 +541,6 @@ struct tess_disk {
 
 /* Prefetch reads in flight per node (prefetchThreads, §11.5). */
 #define TESS_PREFETCH_THREADS 64
-/* Writeback workers in flight per node (§11.4). */
-#define TESS_WB_THREADS 64
-/* NSD requests served at once (§13.5): small (up to 64 KiB) and large. */
-#define TESS_NSD_SMALL_THREADS 64
-#define TESS_NSD_LARGE_THREADS 32
 
 /* Counters of one mount (§21.1); updated with atomic64 ops. */
 struct tess_mount_counters {
@@ -708,6 +766,8 @@ struct tess_sb {
 	u32 evict_head;
 	u32 evict_count;
 	struct work_struct reclaim_work;
+	/* Frees what failed nodes had open after it was deleted. */
+	struct work_struct orphan_work;
 	/* Token reclaim is left alone until then (jiffies): it went through
 	 * every token and found next to nothing to give up. */
 	unsigned long reclaim_after;
@@ -1486,6 +1546,7 @@ int tess_snapshot_op(struct tess_sb *s, u32 op, const u8 *name, size_t len,
 		     size_t cap, u32 *n);
 /* Free orphans nobody has open (mount, §10.3). */
 void tess_reclaim_orphans(struct tess_sb *s);
+void tess_orphan_work(struct work_struct *w);
 void tess_finish_shifts(struct tess_sb *s);
 /* Metadata token pinned and the mount locked, or an error. */
 /*

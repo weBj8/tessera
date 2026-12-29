@@ -19,6 +19,7 @@ pub mod mount;
 pub mod net;
 pub mod plock;
 pub mod policy;
+pub mod queues;
 pub mod retry;
 pub mod reuse;
 pub mod revoke;

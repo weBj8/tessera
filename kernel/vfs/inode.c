@@ -3237,6 +3237,14 @@ void tess_reclaim_orphans(struct tess_sb *s)
 		pr_info("tessera: reclaimed %llu orphans\n", freed);
 }
 
+void tess_orphan_work(struct work_struct *w)
+{
+	struct tess_sb *s = container_of(w, struct tess_sb, orphan_work);
+
+	if (!tess_mount_refuses(s, TESS_WANT_BACKGROUND))
+		tess_reclaim_orphans(s);
+}
+
 #define TESS_READDIR_BATCH 32
 
 struct tess_dc_build {

@@ -338,9 +338,39 @@ down() {
 	done
 }
 
+# Record what the module's workers do (tessera:tessera_work) for work_check,
+# from now on; WORK_TRACE=0: not (benchmarks).
+WORK_TRACE_DIR=/sys/kernel/tracing/instances/tessera
+work_trace() {
+	[ "${WORK_TRACE:-1}" != 0 ] || return 0
+	# (Up to 1.9.0 the module has no such event: an upgrade begins there.)
+	vm "$1" "mkdir -p $WORK_TRACE_DIR && cd $WORK_TRACE_DIR || exit 1
+		[ -d events/tessera ] || exit 0
+		echo 0 >events/tessera/enable && echo global >trace_clock &&
+		echo 16384 >buffer_size_kb && echo >trace &&
+		echo 1 >events/tessera/tessera_work/enable"
+}
+
+# What they did on every VM, against the rules of tess_core::queues.
+work_check() {
+	[ "${WORK_TRACE:-1}" != 0 ] || return 0
+	local v bad=0
+	for v in "${VMS[@]}"; do
+		vm "$v" "[ -d $WORK_TRACE_DIR/events/tessera ]" || { log "NOTE: $v has no trace of its workers"; continue; }
+		vm "$v" "cd $WORK_TRACE_DIR && echo 0 >tracing_on && cat trace >/root/work.trace; echo 1 >tracing_on
+			tess-tools check-trace /root/work.trace" >"$LOGS/work.$v" 2>&1 || {
+			log "FAIL: the workers of $v broke the rules of their queues:"
+			grep -E 'WRONG|STUCK|tess-tools:|no event' "$LOGS/work.$v" | head -n 20 >&2
+			bad=1
+		}
+	done
+	return $bad
+}
+
 # Load the module and start tesserad on a VM.
 start() {
 	vm "$1" "dmesg -C; systemctl start tesserad"
+	work_trace "$1"
 }
 
 up() {
@@ -1741,6 +1771,7 @@ chaos() {
 			ssh "$HOST" "incus start $victim"
 			until vm "$victim" true 2>/dev/null; do sleep 2; done
 			vm "$victim" "systemctl start tesserad"
+			work_trace "$victim"
 			;;
 		partition)
 			sleep 5
@@ -2632,6 +2663,7 @@ upgrade() {
 		vm "$w" "for i in \$(seq 400); do echo $v \$i >>$m/rolling-$n.log; sleep 0.05; done" &
 		sleep 2
 		vm "$v" "umount $m && systemctl stop tesserad && rmmod tessera && dmesg -C && systemctl start tesserad"
+		work_trace "$v"
 		local deadline=$((SECONDS + 60))
 		until vm "$v" "tess fs mount fs3 $m" 2>/dev/null; do
 			[ $SECONDS -lt $deadline ] || { log "FAIL: $v did not come back"; return 1; }
@@ -2943,6 +2975,7 @@ deploy) deploy ;;
 evidence) evidence "${2:-}" ;;
 package) package_step ;;
 restart) restart_vms ;;
+work_check) work_check ;;
 kbuild) kbuild ;;
 debug_check) debug_check ;;
 debug_verify) debug_verify ;;
@@ -2952,15 +2985,15 @@ check_header) check_header ;;
 check_frames) check_frames ;;
 tokcap) tokcap ;;
 single) single ;;
-cluster) cluster ;;
-failover) failover ;;
-slots) slots ;;
+cluster) cluster; work_check ;;
+failover) failover; work_check ;;
+slots) slots; work_check ;;
 panic) panic_step ;;
-chaos) chaos ;;
-stress) stress ;;
-upgrade) upgrade ;;
-pools) pools ;;
-copies) copies ;;
+chaos) chaos; work_check ;;
+stress) stress; work_check ;;
+upgrade) upgrade; work_check ;;
+pools) pools; work_check ;;
+copies) copies; work_check ;;
 s3) s3_step ;;
 pjdfstest) pjdfstest ;;
 xfstests) xfstests ;;

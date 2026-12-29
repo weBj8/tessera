@@ -52,6 +52,7 @@ package_tessera-dkms() {
 	cd "tessera-$pkgver"
 	local dst="$pkgdir/usr/src/tessera-$pkgver"
 	install -d "$dst"
-	cp -a Cargo.toml Cargo.lock .cargo crates kernel vendor dkms.conf REVISION "$dst/"
+	cp -a Cargo.toml Cargo.lock .cargo crates kernel vendor dkms.conf REVISION \
+		RUST-TOOLCHAIN "$dst/"
 	rm -rf "$dst/kernel/rust-target"
 }
