@@ -98,7 +98,7 @@ rules() {
 	done
 	broken writeback live $port COUNT_LATE SUBMIT_FIRST &
 	pids+=($!)
-	for rule in PIECE_OFF REAPS_APART RANGES_APART FLUSHES_APART; do
+	for rule in PIECE_OFF REAPS_APART RANGES_APART FLUSHES_APART REAP_UNPINNED; do
 		port=$((port + 1))
 		broken queues live $port $rule &
 		pids+=($!)

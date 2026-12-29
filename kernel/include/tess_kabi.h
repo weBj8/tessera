@@ -6643,6 +6643,12 @@ uint8_t tess_commit_waits(uint8_t committing, uint8_t mine);
 uint8_t tess_drained(uint32_t seen, uint32_t now, uint32_t pending);
 
 /**
+ * Whether a writer holding `Range` must unpin it before waiting for the
+ * orphan reaper (`tess_core::queues::reap_unpin`).
+ */
+uint8_t tess_reap_unpin(uint8_t pending, uint8_t reaped);
+
+/**
  * Whether what ended with `err` (a negated errno) may succeed when made
  * again: the peer, the view or the token's holder may let it by then.
  */

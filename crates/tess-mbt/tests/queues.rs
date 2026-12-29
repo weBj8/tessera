@@ -56,6 +56,8 @@ struct Node {
     busy: i64,
     asks: BTreeSet<Ask>,
     askq: BTreeMap<i64, Vec<Ask>>,
+    #[serde(rename = "reapWait")]
+    reap_wait: i64,
 }
 
 /// What the spec and the implementation must agree on.
@@ -154,6 +156,10 @@ impl Nodes {
                 assert_eq!(queues::piece(Some(false)), queues::Piece::Leave);
             },
             newReap(n: i64) => self.ask(n, REAP, 1),
+            writeSpace(n: i64) => {
+                assert!(queues::reap_unpin(true, false));
+                self.at(n).reap_wait = 1;
+            },
             start(n: i64) => {
                 let s = self.at(n);
                 let id = s.queue.remove(0);
@@ -334,13 +340,17 @@ impl Nodes {
     }
 
     /// The writeback of a job is over: a revoke may have waited for it, and a
-    /// reap at the other node for that.
+    /// reap at the other node for that (plus any writer waiting on the reap).
     fn job_done(&mut self, n: i64, j: &Job) {
         assert!(self.at(n).jobs.remove(j), "{j:?}");
         if j.range {
             for (n, kind) in [(n, RANGE), (3 - n, REAP)] {
                 let a = *self.at(n).asks.iter().find(|a| a.kind == kind).unwrap();
                 self.ask_done(n, &a);
+            }
+            if self.at(3 - n).reap_wait != 0 {
+                assert!(!queues::reap_unpin(true, true));
+                self.at(3 - n).reap_wait = 0;
             }
         }
     }
@@ -416,6 +426,7 @@ fn queues_follow_the_spec() -> impl Driver {
                 "newMap",
                 "newPiece",
                 "newReap",
+                "writeSpace",
                 "start",
                 "mapHere",
                 "mapNeeds",

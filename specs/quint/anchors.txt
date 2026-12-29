@@ -64,6 +64,11 @@ queues kernel/blk/disk.c:tess_commit_wait fbd6fb9987b7de8a
 queues kernel/blk/disk.c:tess_data_drain 7d736207ada17868
 queues kernel/vfs/super.c:commit_unlocked_flushed 2275dd94966783f3
 queues kernel/vfs/inode.c:reap_one bdd07e75985c9f40
+queues kernel/vfs/inode.c:tess_reap_flush bf987269ed938f94
+queues kernel/vfs/file.c:tess_write_space db1a478369cfea0e
+queues kernel/vfs/file.c:tess_write_iter adbfec25561954c6
+queues kernel/vfs/file.c:tess_page_mkwrite 78cca5cb77a9a613
+queues kernel/vfs/file.c:tess_fallocate 26cc41ee03504ce1
 
 inode_reuse kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
 inode_reuse kernel/vfs/tok.c:tess_icached_next 64457b570e453c06

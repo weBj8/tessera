@@ -2449,6 +2449,19 @@ static void reap_flush_until(struct tess_sb *s, unsigned long timeout)
 	}
 }
 
+/* Whether unlinked inodes are queued for reaping on this mount. */
+bool tess_reap_pending(struct tess_sb *s)
+{
+	bool pending;
+
+	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+		return false;
+	spin_lock(&s->reap_lock);
+	pending = READ_ONCE(s->reap_done) < s->reap_seq;
+	spin_unlock(&s->reap_lock);
+	return pending;
+}
+
 /* Free the inodes queued so far now (syncfs, unmount, low space). */
 void tess_reap_flush(struct tess_sb *s)
 {

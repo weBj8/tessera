@@ -3,7 +3,7 @@
 
 use tess_core::queues::{
     Piece, Queue, Room, Work, commit_waits, drained, ends_here, map_apart, op_work, piece, queue,
-    room, workers,
+    reap_unpin, room, workers,
 };
 
 /// Map a group of blocks for writeback.
@@ -187,4 +187,11 @@ pub extern "C" fn tess_commit_waits(committing: u8, mine: u8) -> u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tess_drained(seen: u32, now: u32, pending: u32) -> u8 {
     u8::from(drained(seen, now, pending))
+}
+
+/// Whether a writer holding `Range` must unpin it before waiting for the
+/// orphan reaper (`tess_core::queues::reap_unpin`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_reap_unpin(pending: u8, reaped: u8) -> u8 {
+    u8::from(reap_unpin(pending != 0, reaped != 0))
 }

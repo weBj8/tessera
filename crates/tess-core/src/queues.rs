@@ -325,6 +325,15 @@ pub const fn drained(seen: u32, now: u32, pending: u32) -> bool {
     seen != now || pending == 0
 }
 
+/// Whether an operation holding a `Range` pin (`tess_write_space`,
+/// `tess_fallocate`) must drop its pin (and `inode_lock`) before flushing
+/// pending orphans (§9.5, §10.4): `pending` means orphans are queued for
+/// reaping and `reaped` means this call already flushed once.
+#[inline]
+pub const fn reap_unpin(pending: bool, reaped: bool) -> bool {
+    pending && !reaped
+}
+
 // ---- what the kernel did ------------------------------------------------------
 
 /// A step the kernel reports (`tessera_work`). `id` names the work, `task` the
@@ -572,6 +581,14 @@ mod tests {
         assert!(ends_here(true, false, true));
         assert!(ends_here(false, true, true));
         assert!(ends_here(false, false, false));
+    }
+
+    #[test]
+    fn a_writer_unpins_range_before_reap_flush() {
+        assert!(reap_unpin(true, false));
+        assert!(!reap_unpin(false, false));
+        assert!(!reap_unpin(true, true));
+        assert!(!reap_unpin(false, true));
     }
 
     #[test]

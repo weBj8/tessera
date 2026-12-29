@@ -34,6 +34,9 @@ module queues {
   pure val REAPS_APART = true
   pure val RANGES_APART = true
   pure val FLUSHES_APART = true
+  // A writer drops its Range pin before waiting for the orphan reaper
+  // (tess_write_space, tess_fallocate).
+  pure val REAP_UNPINNED = true
 
   // Kinds of jobs.
   pure val HERE = 1
@@ -84,6 +87,9 @@ module queues {
     busy: int,
     // Requests of the other node, on a worker and queued.
     asks: Set[Ask], askq: int -> List[Ask],
+    // A writer flushing local orphans before preallocating (`tess_write_space`,
+    // `tess_fallocate`): 1 while waiting for `reaping(s)` to finish.
+    reapWait: int,
   }
 
   var node: int -> Node
@@ -113,7 +119,7 @@ module queues {
   action init = node' = NODES.mapBy(_ => {
     jobs: Set(), queue: List(), pieceq: List(),
     fresh: Set(), going: Set(), durable: Set(), group: 0, busy: 0,
-    asks: Set(), askq: QUEUES.mapBy(_ => List()),
+    asks: Set(), askq: QUEUES.mapBy(_ => List()), reapWait: 0,
   })
 
   // ---- what comes in, at any time -----------------------------------------------
@@ -148,6 +154,15 @@ module queues {
     all { not(reaping(s)), node' = node.set(n, asked(s, REAP, 1)) }
   }
 
+  // A writer (tess_write_space, tess_fallocate) flushes pending orphans when
+  // space is short. Without REAP_UNPINNED it keeps Range pinned across the
+  // wait, blocking any Range revoke on this node.
+  action writeSpace = {
+    nondet n = NODES.oneOf()
+    val s = node.get(n)
+    all { s.reapWait == 0, reaping(s), node' = node.set(n, { ...s, reapWait: 1 }) }
+  }
+
   // ---- writeback here ---------------------------------------------------------------
 
   // Each action's guard also says whether it can go on (`live`).
@@ -164,13 +179,13 @@ module queues {
   }
 
   // A job is done, and with it the revoke that waited for it, and with that the
-  // reap at the other node.
+  // reap at the other node (and any writer waiting on that reap).
   pure def done(ns: int -> Node, n: int, j: Job): int -> Node = {
     val s = without(ns.get(n), j.id)
     val o = ns.get(other(n))
     if (not(j.range)) ns.set(n, s) else
       ns.set(n, { ...s, asks: s.asks.filter(a => a.kind != RANGE) })
-        .set(other(n), { ...o, asks: o.asks.filter(a => a.kind != REAP) })
+        .set(other(n), { ...o, asks: o.asks.filter(a => a.kind != REAP), reapWait: 0 })
   }
 
   def canMap(n: int, j: Job): bool =
@@ -280,7 +295,8 @@ module queues {
 
   // The bytes are written back: a map, here or at the other node.
   def canFlush(n: int, a: Ask): bool =
-    a.kind == RANGE and a.step == 1 and freeIds(node.get(n)) != Set()
+    a.kind == RANGE and a.step == 1 and freeIds(node.get(n)) != Set() and
+    (REAP_UNPINNED or node.get(n).reapWait == 0)
   action writeBack = {
     nondet n = NODES.oneOf()
     nondet a = node.get(n).asks.oneOf()
@@ -385,7 +401,7 @@ module queues {
   }
 
   action step = any {
-    newMap, newPiece, newReap,
+    newMap, newPiece, newReap, writeSpace,
     start, mapHere, mapNeeds, ask, markHere,
     serve, answer, askNeeds, reap, writeBack, give, flushed,
     commitBegin, commitAsks, commitEnd, startPiece, home,
@@ -396,7 +412,7 @@ module queues {
     not(reaping(node.get(1))), node' = node.set(1, asked(node.get(1), REAP, 1)),
   }
   action stepFew = any {
-    newMap, newPiece, newReapHere,
+    newMap, newPiece, newReapHere, writeSpace,
     start, mapHere, mapNeeds, ask, markHere,
     serve, answer, askNeeds, reap, writeBack, give, flushed,
     commitBegin, commitAsks, commitEnd, startPiece, home,
@@ -410,6 +426,7 @@ module queues {
     NODES.forall(n => {
       val s = node.get(n)
       s.jobs == Set() and s.busy == 0 and s.asks == Set() and
+        s.reapWait == 0 and
         QUEUES.forall(q => s.askq.get(q) == List())
     }),
     NODES.exists(n => {
