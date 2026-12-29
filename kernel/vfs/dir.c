@@ -1291,7 +1291,10 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 		return;
 	}
 	if (op->op == TESS_DIROP_FSET_CHECK) {
-		r->err = tess_fset_check_local(s, op->dir, op->uid != 0);
+		if (!op->dir && !op->uid)
+			r->err = tess_reap_kick(s, op->ino, &r->attr.ino);
+		else
+			r->err = tess_fset_check_local(s, op->dir, op->uid != 0);
 		return;
 	}
 	held = tess_tok_mode_key(s, TESS_KEY_INOOBJ, op->dir);

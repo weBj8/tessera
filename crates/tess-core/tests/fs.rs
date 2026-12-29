@@ -2099,8 +2099,8 @@ fn filesets_scope_usage_and_names() {
         )
     })
     .unwrap();
-    create(&mut fs, &mut d, sub, "a", mode::S_IFREG).unwrap();
-    create(&mut fs, &mut d, sub, "b", mode::S_IFREG).unwrap();
+    let a = create(&mut fs, &mut d, sub, "a", mode::S_IFREG).unwrap();
+    let b = create(&mut fs, &mut d, sub, "b", mode::S_IFREG).unwrap();
     assert_eq!(
         create(&mut fs, &mut d, sub, "c", mode::S_IFREG),
         Err(FsError::Quota)
@@ -2144,15 +2144,21 @@ fn filesets_scope_usage_and_names() {
     }
     drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
     drive(&mut fs, &mut d, |x| x.unlink(root.ino, b"sub", true, now())).unwrap();
+    // Unreaped orphans (`a`, `b`, `sub`) still belong to `proj`: delete must refuse.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_delete(b"proj")),
+        Err(FsError::Busy)
+    );
+    for ino in [a, b, sub] {
+        drive(&mut fs, &mut d, |x| x.free_inode(ino)).unwrap();
+    }
     drive(&mut fs, &mut d, |x| x.fileset_delete(b"proj")).unwrap();
     let l = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
     assert_eq!(l.len(), 1);
     assert_eq!(l[0].name, b"root");
     drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"proj", true, now())).unwrap();
-    // The last close frees them (the VFS's evict).
-    for ino in [sub, root.ino] {
-        drive(&mut fs, &mut d, |x| x.free_inode(ino)).unwrap();
-    }
+    // The last close frees it (the VFS's evict).
+    drive(&mut fs, &mut d, |x| x.free_inode(root.ino)).unwrap();
     drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
     drop(fs);
     let mut fs = d.mount(id, 0);
@@ -11008,4 +11014,168 @@ fn a_repair_needs_the_disk_recovering() {
     fs.set_recovering_disks([dd].into_iter().collect());
     drive(&mut fs, &mut d, |x| x.repair_gen(dd, false)).unwrap();
     drive(&mut fs, &mut d, |x| x.repair_gen(dd, true)).unwrap();
+}
+
+/// Deleting a linked independent fileset while unreaped orphan inodes still
+/// charge to its fileset/space must fail with `Busy`; otherwise recreating an
+/// independent fileset reuses the ID and later orphan reaping subtracts from
+/// the new fileset's space inode ledger / `--max-inodes` cap (§16.2).
+#[test]
+fn fileset_delete_linked_refuses_unreaped_orphans_and_preserves_space_inodes() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+
+    // 1. Create linked independent fileset `ind` (ID 1, space 1) with 3 user inodes.
+    let ind_dir = create(&mut fs, &mut d, ROOT, "ind", mode::S_IFDIR | 0o755).unwrap();
+    let ind_id = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_in(b"ind", ind_dir, true, now())
+    })
+    .unwrap();
+    assert_eq!(ind_id, 1);
+
+    let sub = create(&mut fs, &mut d, ind_dir, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let f = create(&mut fs, &mut d, sub, "f", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.map(f, 0, true)).unwrap();
+    let new_f = create(&mut fs, &mut d, ind_dir, "new", mode::S_IFREG | 0o644).unwrap();
+
+    // 2. Unlink all 3 user inodes without calling `free_inode`, leaving them as
+    //    unreaped orphans still charged to fileset 1 / space 1 (`ind` dir is empty).
+    drive(&mut fs, &mut d, |x| x.unlink(sub, b"f", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ind_dir, b"sub", true, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ind_dir, b"new", false, now())).unwrap();
+
+    // 3. Linked fileset delete MUST refuse while unreaped orphans remain!
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_delete(b"ind")),
+        Err(FsError::Busy)
+    );
+
+    // 4. Once all 3 orphans are reaped, `fileset_delete(b"ind")` succeeds cleanly.
+    for ino in [f, sub, new_f] {
+        drive(&mut fs, &mut d, |x| x.free_inode(ino)).unwrap();
+    }
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"ind")).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"ind", true, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(ind_dir)).unwrap();
+
+    // 5. New independent fileset `jset` reusing ID 1 with `--max-inodes 6` starts
+    //    at exact `space_used_inodes == 1` and enforces its cap strictly.
+    let jset_id = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"jset",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 6,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(jset_id, 1);
+    let jsub_id = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"jsub",
+            FilesetCreateOpts {
+                independent: false,
+                space_name: Some(b"jset"),
+                max_inodes: 0,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let jset_a = drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"jset", ROOT, b"jset_a", now())
+    })
+    .unwrap();
+    let dept = create(&mut fs, &mut d, jset_a.ino, "dept", mode::S_IFDIR | 0o755).unwrap();
+    let jsub = drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"jsub", dept, b"jsub", now())
+    })
+    .unwrap();
+    let _ = jsub_id;
+
+    // 3 inodes in space 1 (`jset_a`, `dept`, `jsub`); 3 more reach `--max-inodes 6`.
+    create(&mut fs, &mut d, jset_a.ino, "f1", mode::S_IFREG | 0o644).unwrap();
+    create(&mut fs, &mut d, jsub.ino, "f2", mode::S_IFREG | 0o644).unwrap();
+    create(&mut fs, &mut d, jsub.ino, "f3", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(
+        create(&mut fs, &mut d, jsub.ino, "f4", mode::S_IFREG | 0o644),
+        Err(FsError::NoSpace)
+    );
+    let list = drive(&mut fs, &mut d, |x| x.filesets()).unwrap();
+    let jinfo = list.iter().find(|e| e.id == jset_id).unwrap();
+    assert_eq!(jinfo.space_used_inodes, 6);
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+}
+
+/// Even on a file system without quotas, deleting a linked dependent fileset
+/// must refuse while unreaped orphans still belong to it, so reusing its ID
+/// for a new independent fileset cannot underflow the new space ledger (§16.2).
+#[test]
+fn fileset_delete_linked_dependent_without_quotas_refuses_unreaped_orphans() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(2);
+    let mut fs = d.mount(id, 0);
+    while !drive(&mut fs, &mut d, |x| x.quota_switch_step(false, now())).unwrap() {}
+
+    let dep_dir = create(&mut fs, &mut d, ROOT, "dep", mode::S_IFDIR | 0o755).unwrap();
+    let dep_id = drive(&mut fs, &mut d, |x| {
+        x.fileset_create(b"dep", dep_dir, now())
+    })
+    .unwrap();
+    assert_eq!(dep_id, 1);
+    let f = create(&mut fs, &mut d, dep_dir, "f", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(dep_dir, b"f", false, now())).unwrap();
+
+    // Dependent fileset has no SPACE ledger and quotas are off; still MUST return Busy.
+    assert_eq!(
+        drive(&mut fs, &mut d, |x| x.fileset_delete(b"dep")),
+        Err(FsError::Busy)
+    );
+
+    // Reaping the orphan lets linked delete proceed cleanly.
+    drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
+    drive(&mut fs, &mut d, |x| x.fileset_delete(b"dep")).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"dep", true, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(dep_dir)).unwrap();
+
+    // New independent fileset reusing ID 1 keeps exact space usage.
+    let ind_id = drive(&mut fs, &mut d, |x| {
+        x.fileset_create_unlinked(
+            b"ind2",
+            FilesetCreateOpts {
+                independent: true,
+                space_name: None,
+                max_inodes: 2,
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    assert_eq!(ind_id, 1);
+    let ind_root = drive(&mut fs, &mut d, |x| {
+        x.fileset_link(b"ind2", ROOT, b"ind2", now())
+    })
+    .unwrap();
+    create(&mut fs, &mut d, ind_root.ino, "only", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(
+        create(&mut fs, &mut d, ind_root.ino, "over", mode::S_IFREG | 0o644),
+        Err(FsError::NoSpace)
+    );
+
+    drive(&mut fs, &mut d, |x| x.unmount(now())).unwrap();
+    let mut fs = d.mount(id, 0);
+    let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
 }

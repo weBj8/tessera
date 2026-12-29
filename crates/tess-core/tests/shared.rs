@@ -4164,3 +4164,68 @@ fn repair_ignores_unrelated_open_commit_and_syncs_busy_target() {
         c.op(i, |f| f.unmount(now())).unwrap();
     }
 }
+
+/// Cross-node linked fileset deletion must see unreaped orphans created and
+/// unlinked on another node (via `barrier XW` flushing peer ledgers), refuse
+/// with `Busy` until they are reaped, and preserve `--max-inodes` accuracy
+/// when a new independent fileset reuses the fileset ID (§16.2).
+#[test]
+fn cluster_fileset_delete_linked_refuses_peer_unreaped_orphans() {
+    use tess_core::fs::fileset::FilesetCreateOpts;
+
+    let mut c = Cluster::new(2);
+    let ind = c.create(0, ROOT, "ind", mode::S_IFDIR | 0o755).unwrap();
+    let ind_id = c
+        .op(0, |f| f.fileset_create_in(b"ind", ind, true, now()))
+        .unwrap();
+    assert_eq!(ind_id, 1);
+
+    // Node 1 creates 3 inodes inside `ind` and unlinks them without reaping.
+    let sub = c.create(1, ind, "sub", mode::S_IFDIR | 0o755).unwrap();
+    let f = c.create(1, sub, "f", mode::S_IFREG | 0o644).unwrap();
+    let extra = c.create(1, ind, "new", mode::S_IFREG | 0o644).unwrap();
+    c.op(1, |x| x.unlink(sub, b"f", false, now())).unwrap();
+    c.op(1, |x| x.unlink(ind, b"sub", true, now())).unwrap();
+    c.op(1, |x| x.unlink(ind, b"new", false, now())).unwrap();
+
+    // Node 0 attempts linked delete while node 1's orphans are unreaped: Busy!
+    assert_eq!(c.op(0, |x| x.fileset_delete(b"ind")), Err(FsError::Busy));
+
+    // Node 1 reaps its 3 orphans; node 0's linked delete now succeeds.
+    for ino in [f, sub, extra] {
+        c.op(1, |x| x.free_inode(ino)).unwrap();
+    }
+    c.op(0, |x| x.fileset_delete(b"ind")).unwrap();
+    c.op(0, |x| x.unlink(ROOT, b"ind", true, now())).unwrap();
+    c.op(0, |x| x.free_inode(ind)).unwrap();
+
+    // Node 0 creates `jset` reusing ID 1 with `--max-inodes 4`; node 1 hits NoSpace at 4.
+    let jid = c
+        .op(0, |x| {
+            x.fileset_create_unlinked(
+                b"jset",
+                FilesetCreateOpts {
+                    independent: true,
+                    space_name: None,
+                    max_inodes: 4,
+                },
+                now(),
+            )
+        })
+        .unwrap();
+    assert_eq!(jid, 1);
+    let jroot = c
+        .op(0, |x| x.fileset_link(b"jset", ROOT, b"jset", now()))
+        .unwrap();
+    c.create(1, jroot.ino, "a", mode::S_IFREG | 0o644).unwrap();
+    c.create(1, jroot.ino, "b", mode::S_IFREG | 0o644).unwrap();
+    c.create(1, jroot.ino, "c", mode::S_IFREG | 0o644).unwrap();
+    assert_eq!(
+        c.create(1, jroot.ino, "d", mode::S_IFREG | 0o644),
+        Err(FsError::NoSpace)
+    );
+
+    for i in 0..2 {
+        c.op(i, |x| x.unmount(now())).unwrap();
+    }
+}

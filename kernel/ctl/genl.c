@@ -379,6 +379,89 @@ out:
 	return err;
 }
 
+/*
+ * Kick queued orphan reaping on every peer mount and wait until the orphans
+ * queued so far are freed. Each peer runs non-blocking tess_reap_kick() on
+ * Work::Op and answers -EAGAIN with its target reap_seq while reaping runs on
+ * maint_wq, so no peer worker ever waits on maint_wq or RevokeRange (§11.10).
+ */
+static int tess_fset_reap_peers(struct tess_sb *s)
+{
+	struct tess_dirop *op = NULL;
+	u32 *peers = NULL;
+	u64 *targets = NULL;
+	bool *done = NULL;
+	u32 i, np, cap = 0;
+	unsigned int delay_ms = 10;
+	int err = 0;
+
+	for (;;) {
+		tess_lock(s);
+		np = tess_fs_peer_nodes(s->fs, peers, cap);
+		tess_unlock(s);
+		if (np <= cap)
+			break;
+		kvfree(peers);
+		cap = np;
+		peers = kvmalloc_array(cap, sizeof(*peers), GFP_KERNEL);
+		if (!peers)
+			return -ENOMEM;
+	}
+	if (!np)
+		goto out;
+	op = kzalloc(sizeof(*op), GFP_KERNEL);
+	targets = kvcalloc(np, sizeof(*targets), GFP_KERNEL);
+	done = kvcalloc(np, sizeof(*done), GFP_KERNEL);
+	if (!op || !targets || !done) {
+		err = -ENOMEM;
+		goto out;
+	}
+	op->op = TESS_DIROP_FSET_CHECK;
+	for (;;) {
+		bool any = false;
+
+		if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
+			break;
+		if (signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+		for (i = 0; i < np; i++) {
+			struct tess_dir_reply r = {};
+			int c;
+
+			if (done[i])
+				continue;
+			op->ino = targets[i];
+			c = tess_dir_call(peers[i], s->fs_id, op, &r);
+			if (c || (r.flags & TESS_DIRR_NOT_METANODE)) {
+				done[i] = true;
+				continue;
+			}
+			if (r.err == -EAGAIN) {
+				if (!targets[i])
+					targets[i] = r.attr.ino;
+				any = true;
+			} else {
+				done[i] = true;
+			}
+		}
+		if (!any)
+			break;
+		if (msleep_interruptible(delay_ms)) {
+			err = -EINTR;
+			break;
+		}
+		delay_ms = min(delay_ms * 2, 100U);
+	}
+out:
+	kfree(op);
+	kvfree(targets);
+	kvfree(done);
+	kvfree(peers);
+	return err;
+}
+
 static int tess_fileset_activate(struct tess_sb *s,
 				 const struct tess_fileset_req *req)
 {
@@ -528,6 +611,14 @@ done_create:
 	if (req->op == TESS_FSET_DELETE) {
 		u8 done = 0;
 
+		/* Flush queued background orphan reaps locally and on peer
+		 * mounts (without holding any mount lock or Range pin) so a
+		 * linked fileset emptied by rm -rf does not fail with EBUSY
+		 * behind delayed reaping (§16.2). */
+		tess_reap_flush(s);
+		err = tess_fset_reap_peers(s);
+		if (err)
+			goto put;
 		while (!done) {
 			if (signal_pending(current)) {
 				err = -EINTR;

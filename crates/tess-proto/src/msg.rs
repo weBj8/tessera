@@ -387,9 +387,11 @@ pub mod dir_op {
     /// inode after.
     pub const FSIZE: u8 = 13;
     /// Check whether fileset `mode` (`root_ino` in `dir`) is busy on this
-    /// mount (`uid == 0`: answer `EBUSY` if active dentries or open files
-    /// reference it; `uid != 0`: invalidate its cached junction dentry and
-    /// bump `meta_gen`, §16.2).
+    /// mount (`dir != 0, uid == 0`: answer `EBUSY` if active dentries or open
+    /// files reference it; `dir != 0, uid != 0`: invalidate its cached
+    /// junction dentry and bump `meta_gen`; `dir == 0, uid == 0`: prompt
+    /// queued background orphan reaping without waiting, answering `-EAGAIN`
+    /// with target `reap_seq` in `attr.ino` until drained, §16.2).
     pub const FSET_CHECK: u8 = 14;
     pub const MAX: u8 = FSET_CHECK;
 }

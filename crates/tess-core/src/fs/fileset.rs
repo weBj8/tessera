@@ -75,6 +75,8 @@ pub(super) struct LinkScan {
 #[derive(Debug, Default)]
 pub(super) struct DelScan {
     fset_id: u32,
+    linked: bool,
+    root_change: u64,
     dir_stack: Vec<u64>,
     tree_done: bool,
     orphan_cursor: u64,
@@ -1123,7 +1125,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         block_shift: u8,
         max_ino: u64,
     ) -> Result<bool, FsError> {
-        let e = self.run(|c| {
+        let (e, has_fset_quota) = self.run(|c| {
             let v = c.filesets()?;
             let i = v
                 .iter()
@@ -1131,12 +1133,57 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 .ok_or(FsError::NoEnt)?;
             let e = *v.get(i).ok_or(FsError::Corrupt)?;
             check_deletable_fileset(c, &v, &e)?;
-            Ok(e)
+            let fq = c.fileset_inodes_used(e.id)?.is_some();
+            Ok((e, fq))
         })?;
         // Legacy / convenience path: empty linked fileset demotes root_ino.
         if e.flags & fset_flags::UNLINKED == 0 {
-            self.del_scan = None;
-            return self.fileset_delete_linked(name);
+            let has_space_ledger = e.flags & fset_flags::INDEPENDENT != 0
+                && self.has_fileset_links()
+                && e.flags & fset_flags::EXPLICIT_SPACE != 0;
+            if has_space_ledger || has_fset_quota {
+                self.del_scan = None;
+                return self.fileset_delete_linked(name, None);
+            }
+            // Without a per-fileset or per-space inode ledger (dependent
+            // fileset with quotas off, or pre-level-11 independent fileset
+            // with quotas off), verify in bounded read-only steps that no
+            // `UsedFlagged` orphans still belong to `e.id`, guarded by
+            // `root_ino.change_count` across the final `barrier XW` step.
+            let need_init = self
+                .del_scan
+                .as_ref()
+                .is_none_or(|s| !s.linked || s.fset_id != e.id);
+            if need_init {
+                let root_change = self.run(|c| {
+                    if !c.dir_is_empty(e.root_ino)? {
+                        return Err(FsError::NotEmpty);
+                    }
+                    Ok(c.inode(e.root_ino)?.change_count)
+                })?;
+                self.del_scan = Some(Box::new(DelScan {
+                    fset_id: e.id,
+                    linked: true,
+                    root_change,
+                    orphan_cursor: sysino::FIRST_USER,
+                    orphan_done: false,
+                    ..DelScan::default()
+                }));
+            }
+            let (orphan_done, root_change) = {
+                let s = self.del_scan.as_ref().ok_or(FsError::Corrupt)?;
+                (s.orphan_done, s.root_change)
+            };
+            if !orphan_done {
+                return self.fileset_delete_linked_orphan_check(
+                    e.id,
+                    e.root_ino,
+                    n_reg,
+                    block_shift,
+                    max_ino,
+                );
+            }
+            return self.fileset_delete_linked(name, Some(root_change));
         }
         // Step 1: mark `DELETING` under `barrier XW` (and fast-skip empty independent spaces).
         if e.flags & fset_flags::DELETING == 0 {
@@ -1144,12 +1191,17 @@ impl<L: crate::sync::LockBackend> Fs<L> {
             return self.fileset_delete_begin(name, max_ino);
         }
         // Initialize or synchronize transient scan state for this `DELETING` fileset.
-        let need_init = self.del_scan.as_ref().is_none_or(|s| s.fset_id != e.id);
+        let need_init = self
+            .del_scan
+            .as_ref()
+            .is_none_or(|s| s.linked || s.fset_id != e.id);
         if need_init {
             let skip_all = e.del_cursor >= max_ino;
             let start = e.del_cursor.max(sysino::FIRST_USER);
             self.del_scan = Some(Box::new(DelScan {
                 fset_id: e.id,
+                linked: false,
+                root_change: 0,
                 dir_stack: if skip_all {
                     Vec::new()
                 } else {
@@ -1227,10 +1279,87 @@ impl<L: crate::sync::LockBackend> Fs<L> {
         self.fileset_delete_finish(name, max_ino)
     }
 
+    /// Bounded read-only `UsedFlagged` orphan check for a linked fileset that
+    /// lacks a dedicated space or fileset quota ledger; fails with `Busy` if
+    /// any unreaped orphan still belongs to `fset_id`.
     #[inline(never)]
-    fn fileset_delete_linked(&mut self, name: &[u8]) -> Result<bool, FsError> {
+    fn fileset_delete_linked_orphan_check(
+        &mut self,
+        fset_id: u32,
+        root_ino: u64,
+        n_reg: u32,
+        block_shift: u8,
+        max_ino: u64,
+    ) -> Result<bool, FsError> {
+        let start = self
+            .del_scan
+            .as_ref()
+            .ok_or(FsError::Corrupt)?
+            .orphan_cursor
+            .max(sysino::FIRST_USER);
+        if start >= max_ino {
+            if let Some(scan) = self.del_scan.as_mut() {
+                scan.orphan_done = true;
+            }
+            return Ok(false);
+        }
+        let first_r = u32::try_from(start / u64::from(INOS_PER_REGION))
+            .unwrap_or(u32::MAX)
+            .min(n_reg);
+        let max_r =
+            ((self.cache_cap() / 4) >> block_shift).clamp(1, FSET_DEL_SCAN_REGIONS as usize) as u32;
+        let end_r = first_r.saturating_add(max_r).min(n_reg);
+        let next_cur = self.run(|c| {
+            let mut scanned = 0usize;
+            let mut next_cur = u64::from(end_r) * u64::from(INOS_PER_REGION);
+            'regions: for r in first_r..end_r {
+                let rem = FSET_DEL_SCAN_INODES.saturating_sub(scanned);
+                if rem == 0 {
+                    next_cur = u64::from(r) * u64::from(INOS_PER_REGION);
+                    break;
+                }
+                let reg_from = if r == first_r {
+                    start
+                } else {
+                    u64::from(r) * u64::from(INOS_PER_REGION)
+                };
+                let candidates = c.ino_flagged_from_limit(r, reg_from, rem)?;
+                for ino in candidates {
+                    scanned += 1;
+                    if ino != root_ino
+                        && let Some(d) = c.raw_inode(ino)?
+                        && d.fileset == fset_id
+                    {
+                        return Err(FsError::Busy);
+                    }
+                    if scanned >= FSET_DEL_SCAN_INODES {
+                        next_cur = ino + 1;
+                        break 'regions;
+                    }
+                }
+            }
+            Ok(next_cur)
+        })?;
+        if let Some(scan) = self.del_scan.as_mut() {
+            scan.orphan_cursor = next_cur;
+            if next_cur >= max_ino {
+                scan.orphan_done = true;
+            }
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn fileset_delete_linked(
+        &mut self,
+        name: &[u8],
+        expected_root_change: Option<u64>,
+    ) -> Result<bool, FsError> {
+        // Fold local uncommitted space/quota ledger deltas before inspecting usage.
+        self.sync()?;
         let v = self.freeing(|f| {
             f.run(|c| {
+                c.need(barrier_key(), Mode::Xw)?;
                 let mut v = c.filesets()?;
                 let i = v
                     .iter()
@@ -1241,14 +1370,24 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 if e.flags & fset_flags::UNLINKED != 0 {
                     return Err(FsError::Inval);
                 }
-                if c.geo.space_of_fileset(e.id) != 0 || c.has_fileset_links {
-                    c.need(barrier_key(), Mode::Xw)?;
-                }
                 if !c.dir_is_empty(e.root_ino)? {
                     return Err(FsError::NotEmpty);
                 }
-                v.remove(i);
                 let mut d = c.inode(e.root_ino)?;
+                if expected_root_change.is_some_and(|want| d.change_count != want) {
+                    return Err(FsError::Busy);
+                }
+                if e.flags & fset_flags::INDEPENDENT != 0
+                    && c.has_fileset_links
+                    && e.flags & fset_flags::EXPLICIT_SPACE != 0
+                    && c.space_inodes_used(e.id)? > 1
+                {
+                    return Err(FsError::Busy);
+                }
+                if c.fileset_inodes_used(e.id)?.is_some_and(|u| u > 1) {
+                    return Err(FsError::Busy);
+                }
+                v.remove(i);
                 d.fileset = e.parent;
                 d.flags &= !iflags::FSET_ROOT;
                 c.put_inode(e.root_ino, &d)?;
@@ -1259,7 +1398,9 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 Ok(v)
             })
         })?;
+        self.sync()?;
         self.set_fileset_spaces(&v);
+        self.del_scan = None;
         Ok(true)
     }
 
@@ -1615,7 +1756,9 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 true
             }
         } else {
-            false
+            self.sync()?;
+            self.run(|c| c.fileset_inodes_used(e.id))?
+                .is_some_and(|used| used > 1)
         };
         if let Some(scan) = self.del_scan.as_mut() {
             scan.need_full_scan = Some(need_fallback);
@@ -1653,6 +1796,7 @@ impl<L: crate::sync::LockBackend> Fs<L> {
     /// remove the entry from `FSETTAB`, and sync.
     #[inline(never)]
     fn fileset_delete_finish(&mut self, name: &[u8], max_ino: u64) -> Result<bool, FsError> {
+        self.sync()?;
         let (done, v) = self.freeing(|f| {
             f.run(|c| {
                 c.need(barrier_key(), Mode::Xw)?;
@@ -1668,10 +1812,20 @@ impl<L: crate::sync::LockBackend> Fs<L> {
                 {
                     return Err(FsError::Inval);
                 }
-                let mut left_blocks = FSET_DEL_BLOCKS;
-                if c.raw_inode(e.root_ino)?.is_some()
-                    && !purge_fset_inode(c, e.root_ino, &mut left_blocks)?
+                let has_root = c.raw_inode(e.root_ino)?.is_some();
+                let expected = u64::from(has_root);
+                if e.flags & fset_flags::INDEPENDENT != 0
+                    && c.has_fileset_links
+                    && e.flags & fset_flags::EXPLICIT_SPACE != 0
+                    && c.space_inodes_used(e.id)? > expected
                 {
+                    return Err(FsError::Busy);
+                }
+                if c.fileset_inodes_used(e.id)?.is_some_and(|u| u > expected) {
+                    return Err(FsError::Busy);
+                }
+                let mut left_blocks = FSET_DEL_BLOCKS;
+                if has_root && !purge_fset_inode(c, e.root_ino, &mut left_blocks)? {
                     let slot = v.get_mut(i).ok_or(FsError::Corrupt)?;
                     slot.del_cursor = max_ino;
                     c.put_filesets(&v)?;

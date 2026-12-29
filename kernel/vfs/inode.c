@@ -2462,6 +2462,34 @@ bool tess_reap_pending(struct tess_sb *s)
 	return pending;
 }
 
+/*
+ * Prompt queued orphan reaping on this mount without waiting (safe from
+ * Work::Op without forming a Work::Op -> maint_wq -> RevokeRange -> Op
+ * queue cycle). Snapshots s->reap_seq into *out_target when target == 0,
+ * returning -EAGAIN while s->reap_done < target and 0 once drained.
+ */
+int tess_reap_kick(struct tess_sb *s, u64 target, u64 *out_target)
+{
+	bool done, queued;
+
+	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn)) {
+		if (out_target)
+			*out_target = target;
+		return 0;
+	}
+	spin_lock(&s->reap_lock);
+	if (!target)
+		target = s->reap_seq;
+	done = READ_ONCE(s->reap_done) >= target;
+	queued = !done && !list_empty(&s->reaps);
+	spin_unlock(&s->reap_lock);
+	if (out_target)
+		*out_target = target;
+	if (queued)
+		mod_delayed_work(tm.maint_wq, &s->reap_work, 0);
+	return done ? 0 : -EAGAIN;
+}
+
 /* Free the inodes queued so far now (syncfs, unmount, low space). */
 void tess_reap_flush(struct tess_sb *s)
 {

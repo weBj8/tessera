@@ -446,6 +446,16 @@ impl<L: crate::sync::LockBackend> Ctx<'_, L> {
         Ok(ui)
     }
 
+    /// Allocated inodes charged to fileset `id` across all log slots when
+    /// fileset quotas are enabled, or `None` when quotas are off.
+    pub(crate) fn fileset_inodes_used(&mut self, id: u32) -> Result<Option<u64>, FsError> {
+        if !self.quota_kind_on(kind::FILESET)? {
+            return Ok(None);
+        }
+        let (_, ui, _, _) = self.usage(kind::FILESET, id)?;
+        Ok(Some(ui))
+    }
+
     /// Set the hard inode limit of independent space `space` under the
     /// barrier (`0` = unlimited). Reclaims unused node shares if needed and
     /// refuses a non-zero limit below current allocated `used_inodes`.

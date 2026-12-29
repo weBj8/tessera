@@ -1858,6 +1858,7 @@ static inline bool tess_tok_reclaim_paused(struct tess_sb *s)
 	return time_before(jiffies, READ_ONCE(s->reclaim_after));
 }
 bool tess_reap_pending(struct tess_sb *s);
+int tess_reap_kick(struct tess_sb *s, u64 target, u64 *out_target);
 void tess_reap_flush(struct tess_sb *s);
 void tess_reap_flush_statfs(struct tess_sb *s);
 int tess_reap_commit(struct tess_sb *s);
