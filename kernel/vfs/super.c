@@ -802,7 +802,7 @@ static void tess_withdraw_work(struct work_struct *w)
 	if (acked) {
 		pr_warn("tessera: file system %16phN withdrawn: another node recovers its journal\n",
 			s->fs_id);
-		atomic_long_inc(&s->meta_gen);
+		tess_meta_gen_bump(s);
 		tess_drop_pages(s->sb);
 		if (READ_ONCE(s->mounted))
 			queue_delayed_work(tm.io_wq, &s->plock_work, 0);
@@ -852,7 +852,7 @@ void tess_check_errors(struct tess_sb *s)
 		return;
 	tess_withdraw_mark(s, false);
 	wake_up_all(&s->reap_wq);
-	atomic_long_inc(&s->meta_gen);
+	tess_meta_gen_bump(s);
 	tess_tok_all_lock(s);
 	tess_fs_withdraw(s->fs);
 	tess_tok_all_unlock(s);
@@ -878,7 +878,7 @@ int tess_withdraw_fs(const u8 fs_id[16])
 	tess_withdraw_mark(s, true);
 	wake_up_all(&s->jnl_wq);
 	wake_up_all(&s->reap_wq);
-	atomic_long_inc(&s->meta_gen);
+	tess_meta_gen_bump(s);
 	if (down_write_trylock(&s->meta_rwsem)) {
 		tess_tok_all_lock(s);
 		tess_fs_withdraw(s->fs);

@@ -1343,13 +1343,23 @@ static void serve(struct tess_sb *s, u32 from, const struct tess_dirop *op,
 			return;
 		}
 	}
-	r->err = serve_op(s, from, op, r);
+	{
+		bool mut = op->op != TESS_DIROP_LOOKUP;
+
+		if (mut)
+			tess_dir_mut_begin(s, op->dir);
+		r->err = serve_op(s, from, op, r);
+		if (mut)
+			tess_dir_mut_end(s, op->dir);
+	}
 	if (idle) {
 		r->flags |= TESS_DIRR_IDLE;
 		if (op->op != TESS_DIROP_LOOKUP && held == TESS_MODE_RO)
 			r->flags |= TESS_DIRR_RO_IDLE;
 	}
 	if (!r->err && dir_changed(op, r)) {
+		if (op->op == TESS_DIROP_RMDIR)
+			tess_dir_names_gone(s, op->ino);
 		served_change(s->dirs, op->dir, from);
 		serve_changed(s, r);
 	}
@@ -1380,7 +1390,7 @@ int tess_fset_check_local(struct tess_sb *s, u64 root_ino, bool drop)
 
 	if (!inode) {
 		if (drop)
-			atomic_long_inc(&s->meta_gen);
+			tess_meta_gen_bump(s);
 		return 0;
 	}
 	if (!drop && atomic_read(&TESS_I(inode)->opens) > 0) {
@@ -1401,7 +1411,7 @@ int tess_fset_check_local(struct tess_sb *s, u64 root_ino, bool drop)
 	}
 	iput(inode);
 	if (drop)
-		atomic_long_inc(&s->meta_gen);
+		tess_meta_gen_bump(s);
 	return err;
 }
 

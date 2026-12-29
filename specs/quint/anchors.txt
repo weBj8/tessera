@@ -21,7 +21,7 @@ handover kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
 tokens kernel/vfs/tok.c:tess_tok_begin_revoke_key 94f60a6e3b226f8f
 tokens kernel/vfs/tok.c:begin_revoke_meta c61f74100ff7fdc2
 tokens kernel/vfs/tok.c:tess_tok_end_revoke_key 1a1a4cce029edb15
-tokens kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
+tokens kernel/vfs/tok.c:tess_handle_revoke 0a3ffbf561054169
 tokens kernel/vfs/tok.c:tess_tok_pin_key 8d3bfc68df4d305f
 tokens kernel/vfs/tok.c:tess_tok_granted_key 74a2e46a7c2d1c25
 
@@ -49,7 +49,7 @@ queues kernel/vfs/inode.c:tess_reap_here efe881ddfa9e1145
 queues kernel/net/call.c:tess_queue_revoke 17cff650f06cc6ac
 queues kernel/net/call.c:tess_queue_serve f89cfacfe4674d54
 queues kernel/net/call.c:tess_queue_serve_fast b2ed2f921b29d9d1
-queues kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
+queues kernel/vfs/tok.c:tess_handle_revoke 0a3ffbf561054169
 queues kernel/vfs/super.c:tess_checkpoint_unlocked 65b381b3d714cf24
 queues kernel/net/call.c:tess_recover_work 2508238a7838f9ac
 queues kernel/net/call.c:tess_queue_recover 1d973f61a02eaa5c
@@ -70,7 +70,7 @@ queues kernel/vfs/file.c:tess_write_iter adbfec25561954c6
 queues kernel/vfs/file.c:tess_page_mkwrite 78cca5cb77a9a613
 queues kernel/vfs/file.c:tess_fallocate d71575354bae6e1e
 
-queues_barrier kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
+queues_barrier kernel/vfs/tok.c:tess_handle_revoke 0a3ffbf561054169
 queues_barrier kernel/vfs/super.c:commit_unlocked_flushed 2275dd94966783f3
 queues_barrier kernel/vfs/super.c:tess_commit_work bc8b14b6de96caef
 queues_barrier kernel/net/call.c:tess_queue_revoke 17cff650f06cc6ac
@@ -86,7 +86,7 @@ queues_recovery kernel/net/call.c:tess_serve_work a20f5a56b7595ae6
 queues_recovery kernel/net/call.c:tess_queue_serve f89cfacfe4674d54
 queues_recovery kernel/net/call.c:tess_queue_serve_fast b2ed2f921b29d9d1
 
-inode_reuse kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
+inode_reuse kernel/vfs/tok.c:tess_handle_revoke 0a3ffbf561054169
 inode_reuse kernel/vfs/tok.c:tess_icached_next 64457b570e453c06
 inode_reuse kernel/vfs/inode.c:drop_freed 5783f5102794db87
 inode_reuse kernel/vfs/inode.c:tess_free_orphan b480e000a126f7b3
@@ -109,7 +109,7 @@ plock_failures kernel/net/call.c:tess_plock_call f20b138bb86e6590
 plock_failures kernel/net/call.c:tess_report_work 9c59307dabd1f417
 plock_failures kernel/vfs/super.c:tess_withdraw_mark c15d8db20c45d775
 plock_failures kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
-plock_failures kernel/vfs/super.c:tess_withdraw_work 2110143d102ffe7b
+plock_failures kernel/vfs/super.c:tess_withdraw_work ab49f384d04d2e85
 plock_failures kernel/vfs/super.c:tess_retire_withdrawn a69a516811e3b3c2
 plock_failures kernel/vfs/super.c:tess_fill_super 871079267d670923
 plock_failures kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
@@ -127,7 +127,7 @@ recovery kernel/net/call.c:recover_once d79d76b89b77ddce
 recovery kernel/net/call.c:tess_recoveries_recheck 65d547c6f4050b97
 recovery kernel/vfs/super.c:tess_withdraw_mark c15d8db20c45d775
 recovery kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
-recovery kernel/vfs/super.c:tess_withdraw_work 2110143d102ffe7b
+recovery kernel/vfs/super.c:tess_withdraw_work ab49f384d04d2e85
 recovery kernel/vfs/super.c:tess_retire_withdrawn a69a516811e3b3c2
 
 repair kernel/blk/disk.c:copy_write_one 48102c0905d81e15
@@ -136,7 +136,7 @@ repair kernel/blk/disk.c:copies_missed 314dadfb7c45d63d
 repair kernel/blk/disk.c:copies_write d5c58484b3a68ee5
 repair kernel/ctl/genl.c:tess_disk_state_cmd 72b5b876422ed21c
 repair kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
-repair kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
+repair kernel/vfs/tok.c:tess_handle_revoke 0a3ffbf561054169
 repair kernel/vfs/file.c:tess_job_run e59b16f03580fc52
 repair kernel/vfs/file.c:tess_move b0fd40740c617ee2
 repair kernel/vfs/file.c:move_copy ec1512024bf69aab

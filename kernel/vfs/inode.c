@@ -509,7 +509,8 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 	if (tess_is_snapdir(dir, d))
 		return tess_snapdir_lookup(dir, d);
 	if (likely(!tess_is_snap_ino(dir->i_ino) &&
-		   !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn))) {
+		   !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
+		   !tess_dir_mut_busy(dir))) {
 		struct tess_dircache *dc;
 		unsigned long dgen, dcgen;
 		u64 found_ino = 0;
@@ -520,7 +521,7 @@ static struct dentry *tess_lookup(struct inode *dir, struct dentry *d,
 		smp_rmb();
 		dgen = tess_dentry_gen(dir);
 		dcgen = dgen + atomic_long_read(&TESS_I(dir)->dc_gen);
-		if (dc && dc->gen == dcgen) {
+		if (dc && dc->gen == dcgen && !tess_dir_mut_busy(dir)) {
 			const char *names = (const char *)&dc->ents[dc->n_ents];
 			const char *qname = d->d_name.name;
 			const u8 nlen = (u8)d->d_name.len;
@@ -963,6 +964,8 @@ static noinline int ship_new(struct inode *dir, struct dentry *d, u32 node,
 	op->rdev = new_encode_dev(rdev);
 	err = ship(dir, node, op, &r);
 	if (err > 0) {
+		if (r.err == -EEXIST)
+			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
 		*errp = r.err ? r.err : PTR_ERR_OR_ZERO(shipped_dentry(dir, d, &r));
 		return 1;
 	}
@@ -1007,8 +1010,11 @@ static int tess_new(struct mnt_idmap *idmap, struct inode *dir,
 			     from_kuid(&init_user_ns, uid),
 			     from_kgid(&init_user_ns, gid), new_encode_dev(rdev),
 			     0, tess_now(), NULL, &a, &pa);
-	if (err)
+	if (err) {
+		if (err == -EEXIST)
+			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
 		goto release;
+	}
 	tess_inode_set_attr(dir, &pa);
 	inode = tess_iget(dir->i_sb, &a);
 	if (IS_ERR(inode)) {
@@ -1036,7 +1042,11 @@ static int tess_create(struct mnt_idmap *idmap, struct inode *dir,
 		       struct dentry *d, umode_t mode, bool excl)
 #endif
 {
-	return tess_new(idmap, dir, d, (mode & ~S_IFMT) | S_IFREG, 0);
+	int err = tess_new(idmap, dir, d, (mode & ~S_IFMT) | S_IFREG, 0);
+
+	if (err == -EEXIST)
+		d_drop(d);
+	return err;
 }
 
 /* Ship O_CREAT atomic_open to `dir`'s metanode (`noinline`: keeps `r` off
@@ -1136,6 +1146,9 @@ int tess_atomic_open(struct inode *dir, struct dentry *d, struct file *file,
 				break;
 			}
 			if (err != -EEXIST || (flags & O_EXCL)) {
+				if (err == -EEXIST && d_really_is_negative(d) &&
+				    !d_in_lookup(d))
+					d_drop(d);
 				dput(res);
 				return err;
 			}
@@ -1195,13 +1208,21 @@ int tess_atomic_open(struct inode *dir, struct dentry *d, struct file *file,
 static struct dentry *tess_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 				 struct dentry *d, umode_t mode)
 {
-	return ERR_PTR(tess_new(idmap, dir, d, (mode & ~S_IFMT) | S_IFDIR, 0));
+	int err = tess_new(idmap, dir, d, (mode & ~S_IFMT) | S_IFDIR, 0);
+
+	if (err == -EEXIST)
+		d_drop(d);
+	return ERR_PTR(err);
 }
 
 static int tess_mknod(struct mnt_idmap *idmap, struct inode *dir,
 		      struct dentry *d, umode_t mode, dev_t rdev)
 {
-	return tess_new(idmap, dir, d, mode, rdev);
+	int err = tess_new(idmap, dir, d, mode, rdev);
+
+	if (err == -EEXIST)
+		d_drop(d);
+	return err;
 }
 
 /*
@@ -1288,10 +1309,10 @@ static void give_rec(struct tess_sb *s, struct inode *inode)
 	tess_tok_all_lock(s);
 	unit = tess_fs_tok_give_rec(s->fs, tm.node, inode->i_ino,
 				    !atomic_read(&s->tok_inflight));
-	tess_tok_all_unlock(s);
-	tess_unlock(s);
 	if (unit != U64_MAX)
 		tess_rec_gone_unit(s, unit);
+	tess_tok_all_unlock(s);
+	tess_unlock(s);
 	tess_run_actions();
 	tess_ctl_unlock();
 	if (unit != U64_MAX)
@@ -1351,12 +1372,15 @@ static noinline int ship_remove(struct inode *dir, struct dentry *d, u32 node,
 	err = ship(dir, node, op, &r);
 	if (err > 0) {
 		if (r.err) {
+			if (r.err == -ENOENT || r.err == -ESTALE)
+				set_dentry_gen(d, TESS_DENTRY_SHIPPED);
 			*errp = r.err;
 			return 1;
 		}
 		set_nlink(inode, r.attr.nlink);
 		inode_set_ctime_to_ts(inode, ts64(r.attr.ctime));
 		tess_statcache_invalidate(inode);
+		set_dentry_gen(d, TESS_DENTRY_SHIPPED);
 		if (!inode->i_nlink)
 			tess_open_cache_drop(inode);
 		if (r.flags & TESS_DIRR_FREED)
@@ -1387,8 +1411,11 @@ static int tess_remove(struct inode *dir, struct dentry *d, bool rmdir)
 	prefetch_dir_unlinks(s, dir->i_ino, inode->i_ino);
 	err = tess_ns_remove(s, dir->i_ino, &d->d_name, inode->i_ino, rmdir,
 			     false, tess_now(), NULL, &a, &pa);
-	if (err)
+	if (err) {
+		if (err == -ENOENT || err == -ESTALE)
+			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
 		return err;
+	}
 	tess_inode_set_attr(dir, &pa);
 	/* The inode is freed by evict_inode once it is no longer in use. */
 	set_nlink(inode, a.nlink);
@@ -1434,8 +1461,15 @@ static noinline int ship_rename(struct inode *dir, struct dentry *od,
 	err = ship(dir, node, op, &r);
 	if (err <= 0)
 		return err;
-	if (r.err)
+	if (r.err) {
+		if (r.err == -ENOENT || r.err == -ESTALE || r.err == -EEXIST) {
+			set_dentry_gen(od, TESS_DENTRY_SHIPPED);
+			set_dentry_gen(nd, TESS_DENTRY_SHIPPED);
+			if (r.err == -EEXIST && d_really_is_negative(nd))
+				d_drop(nd);
+		}
 		return r.err;
+	}
 	tess_inode_set_attr(moved, &r.attr);
 	if (victim && (r.flags & TESS_DIRR_OTHER) &&
 	    victim->i_ino == r.other.ino) {
@@ -1473,6 +1507,7 @@ static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 	struct inode *victim = d_inode(nd);
 	struct inode *moved = d_inode(od);
 	struct tess_ns_renamed r;
+	unsigned long ogen, ngen;
 	int err;
 
 	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
@@ -1483,12 +1518,24 @@ static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 		if (err)
 			return err < 0 ? err : 0;
 	}
+	ogen = tess_dentry_gen(odir);
+	ngen = tess_dentry_gen(ndir);
 	err = tess_ns_rename(s, odir->i_ino, &od->d_name, ndir->i_ino,
 			     &nd->d_name, flags, moved->i_ino,
 			     victim ? victim->i_ino : 0, false,
 			     tess_now(), NULL, &r);
-	if (err < 0)
+	if (err < 0) {
+		if (err == -ENOENT || err == -ESTALE || err == -EEXIST) {
+			set_dentry_gen(od, TESS_DENTRY_SHIPPED);
+			set_dentry_gen(nd, TESS_DENTRY_SHIPPED);
+			if (err == -EEXIST && d_really_is_negative(nd))
+				d_drop(nd);
+		}
 		return err;
+	}
+	set_dentry_gen(od, ngen);
+	if (flags & RENAME_EXCHANGE)
+		set_dentry_gen(nd, ogen);
 	tess_inode_set_attr(odir, &r.odir);
 	if (ndir != odir)
 		tess_inode_set_attr(ndir, &r.ndir);
@@ -1520,6 +1567,10 @@ static noinline int ship_link(struct inode *dir, struct dentry *d,
 	err = ship(dir, node, op, &r);
 	if (err > 0) {
 		if (r.err) {
+			if (r.err == -EEXIST) {
+				set_dentry_gen(d, TESS_DENTRY_SHIPPED);
+				d_drop(d);
+			}
 			*errp = r.err;
 			return 1;
 		}
@@ -1555,8 +1606,13 @@ static int tess_link(struct dentry *old, struct inode *dir, struct dentry *d)
 	gen = tess_dentry_gen(dir);
 	err = tess_ns_link(s, inode->i_ino, dir->i_ino, &d->d_name, tess_now(),
 			   NULL, &a, &pa);
-	if (err)
+	if (err) {
+		if (err == -EEXIST) {
+			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
+			d_drop(d);
+		}
 		return err;
+	}
 	tess_inode_set_attr(dir, &pa);
 	tess_inode_set_attr(inode, &a);
 	WRITE_ONCE(TESS_I(inode)->tmpfile, false);
@@ -1585,6 +1641,10 @@ static noinline int ship_symlink(struct mnt_idmap *idmap, struct inode *dir,
 			    mapped_fsgid(idmap, i_user_ns(dir)));
 	err = ship(dir, node, op, &r);
 	if (err > 0) {
+		if (r.err == -EEXIST) {
+			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
+			d_drop(d);
+		}
 		*errp = r.err ? r.err : PTR_ERR_OR_ZERO(shipped_dentry(dir, d, &r));
 		return 1;
 	}
@@ -1618,8 +1678,13 @@ static int tess_symlink(struct mnt_idmap *idmap, struct inode *dir,
 			      from_kgid(&init_user_ns,
 					mapped_fsgid(idmap, i_user_ns(dir))),
 			      0, tess_now(), NULL, &a, &pa);
-	if (err)
+	if (err) {
+		if (err == -EEXIST) {
+			set_dentry_gen(d, TESS_DENTRY_SHIPPED);
+			d_drop(d);
+		}
 		return err;
+	}
 	tess_inode_set_attr(dir, &pa);
 	inode = tess_iget(dir->i_sb, &a);
 	if (IS_ERR(inode))
@@ -2537,8 +2602,6 @@ static u32 shed_now(struct tess_sb *s, u32 *wait)
 	tess_tok_all_lock(s);
 	went = tess_fs_tok_shed(s->fs, tm.node, wait, rec_units,
 				rec_units ? TESS_SHED_REC_MAX : 0, &n_rec);
-	tess_tok_all_unlock(s);
-	tess_unlock(s);
 	if (went) {
 		if (rec_units && n_rec <= TESS_SHED_REC_MAX) {
 			for (i = 0; i < n_rec; i++)
@@ -2546,8 +2609,11 @@ static u32 shed_now(struct tess_sb *s, u32 *wait)
 		} else {
 			atomic_long_inc(&s->rec_all);
 			atomic_long_inc(&s->obj_all);
+			tess_meta_gen_bump(s);
 		}
 	}
+	tess_tok_all_unlock(s);
+	tess_unlock(s);
 	tess_run_actions();
 	tess_ctl_unlock();
 	kfree(rec_units);
@@ -2676,8 +2742,6 @@ static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *next)
 				   xattr_inos, xattr_inos ? cap : 0, &n_xattr);
 	WRITE_ONCE(s->reclaim_after, jiffies + msecs_to_jiffies(pause));
 	atomic_set(&s->tok_cached, tess_fs_tok_cached(s->fs));
-	tess_tok_all_unlock(s);
-	tess_unlock(s);
 	if (went) {
 		if (rec_units && n_rec <= cap) {
 			for (i = 0; i < n_rec; i++)
@@ -2686,21 +2750,24 @@ static u32 reclaim_now(struct tess_sb *s, u32 max_drop, u32 *next)
 			atomic_long_inc(&s->rec_all);
 		}
 		if (obj_inos && n_obj <= cap) {
-			for (i = 0; i < n_obj; i++)
+			for (i = 0; i < n_obj; i++) {
 				tess_obj_gone_ino(s, obj_inos[i]);
+				tess_dir_names_gone(s, obj_inos[i]);
+			}
 		} else if (n_obj > 0) {
 			atomic_long_inc(&s->obj_all);
+			tess_meta_gen_bump(s);
 		}
 	}
+	tess_tok_all_unlock(s);
+	tess_unlock(s);
 	tess_run_actions();
 	tess_ctl_unlock();
 	if (obj_inos) {
 		u32 lim = min_t(u32, n_obj, cap);
 
-		for (i = 0; i < lim; i++) {
-			tess_dircache_invalidate_ino(s, obj_inos[i]);
+		for (i = 0; i < lim; i++)
 			tess_forget_acls(s, TESS_KEY_INOOBJ, obj_inos[i]);
-		}
 	}
 	for (i = 0; i < n_xattr; i++)
 		tess_forget_acls(s, TESS_KEY_INOOBJ, xattr_inos[i]);
@@ -3413,6 +3480,7 @@ static void dc_build_install(struct inode *dir, struct tess_dc_build *b)
 		memcpy((char *)dc + hdr_ents, b->names, b->names_len);
 	}
 	ok = !READ_ONCE(s->expelled) && !READ_ONCE(s->withdrawn) &&
+	     !tess_dir_mut_busy(dir) &&
 	     tess_dircache_gen(dir) == b->gen &&
 	     tess_tok_mode_key(s, TESS_KEY_INOOBJ, dir->i_ino) >=
 		     TESS_MODE_RO;
@@ -3469,7 +3537,7 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	if (likely(!tess_is_snap_ino(dir->i_ino) &&
-		   !READ_ONCE(s->withdrawn))) {
+		   !READ_ONCE(s->withdrawn) && !tess_dir_mut_busy(dir))) {
 		struct tess_dircache *dc;
 		unsigned long gen;
 
@@ -3477,7 +3545,7 @@ static int tess_readdir(struct file *file, struct dir_context *ctx)
 		dc = rcu_dereference(TESS_I(dir)->dircache);
 		smp_rmb();
 		gen = tess_dircache_gen(dir);
-		if (dc && dc->gen == gen) {
+		if (dc && dc->gen == gen && !tess_dir_mut_busy(dir)) {
 			if ((u64)ctx->pos >= (u64)dc->eof_pos) {
 				rcu_read_unlock();
 				return 0;

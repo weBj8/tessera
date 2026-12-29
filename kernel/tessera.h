@@ -658,6 +658,12 @@ struct tess_sb {
 	/* Bumped whenever the metadata token is lost: cached dentries and
 	 * attributes from before are revalidated (d_time holds the value). */
 	atomic_long_t meta_gen;
+	/* Active shipped mutations per directory hash bucket (§9.8, §11.2):
+	 * non-zero while a metanode runs a remote namespace change on a
+	 * directory in this bucket, forcing dentry/dircache revalidation
+	 * across the [commit, dgen-bump] window under shared meta_rwsem. */
+#define TESS_DIR_BUSY_BUCKETS 64
+	atomic_t dir_mut_busy[TESS_DIR_BUSY_BUCKETS];
 	/* statCache & extCache generations (§11.2): rec_all/obj_all grow when
 	 * bulk tokens are shed; per-bucket counters grow when an InodeRec,
 	 * InodeObj, or Range token leaves >= RO. */
@@ -1011,6 +1017,20 @@ static inline struct tess_inode *TESS_I(struct inode *inode)
 static inline struct tess_sb *TESS_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+static inline void tess_meta_gen_bump(struct tess_sb *s)
+{
+	atomic_long_inc_return(&s->meta_gen);
+}
+
+static inline bool tess_dir_mut_busy(struct inode *dir)
+{
+	struct tess_sb *s = TESS_SB(dir->i_sb);
+
+	return atomic_read_acquire(
+		       &s->dir_mut_busy[dir->i_ino & (TESS_DIR_BUSY_BUCKETS - 1)]) !=
+	       0;
 }
 
 /* What a dentry of `dir` looked up now is valid for: the mount's
@@ -1623,6 +1643,8 @@ struct inode *tess_icached_gen(struct tess_sb *s, u64 ino, u32 gen);
 struct inode *tess_icached_next(struct tess_sb *s, struct tess_ino_walk *w);
 struct inode *tess_icached_rcu_next(struct tess_sb *s, struct tess_ino_walk *w);
 void tess_dir_names_gone(struct tess_sb *s, u64 dir);
+void tess_dir_mut_begin(struct tess_sb *s, u64 dir);
+void tess_dir_mut_end(struct tess_sb *s, u64 dir);
 void tess_dircache_drop(struct inode *inode);
 void tess_dircache_invalidate_ino(struct tess_sb *s, u64 dir);
 /* vfs/inode.c */

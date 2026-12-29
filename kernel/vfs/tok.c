@@ -1937,16 +1937,16 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			case TESS_REV_FINISH:
 				keep = act.keep;
 				forget = act.forget_acls != 0;
+				if (act.bump_meta_gen)
+					tess_meta_gen_bump(s);
+				if (act.forget_dir)
+					tess_dir_names_gone(s, q->key_ino);
 				tess_tok_end_revoke_key(
 					s, q->key_type, q->key_ino, keep,
 					!atomic_read(&s->tok_inflight),
 					q->ticket, seq);
 				tess_check_errors(s);
 				tess_unlock(s);
-				if (act.bump_meta_gen)
-					atomic_long_inc(&s->meta_gen);
-				if (act.forget_dir)
-					tess_dir_names_gone(s, q->key_ino);
 				if (forget)
 					tess_forget_acls(s, q->key_type,
 							 q->key_ino);
@@ -2059,16 +2059,34 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 
 /* ---- dentries --------------------------------------------------------- */
 
-void tess_dir_names_gone(struct tess_sb *s, u64 dir)
+static int dir_names_gone_cb(struct inode *inode, void *data)
 {
-	struct tess_ino_walk w = { .ino = dir };
-	struct inode *inode;
-
-	while ((inode = tess_icached_rcu_next(s, &w))) {
+	if (inode->i_ino == *(u64 *)data) {
 		atomic_long_inc_return(&TESS_I(inode)->dgen);
 		tess_dircache_drop(inode);
-		iput(inode);
 	}
+	return 0;
+}
+
+void tess_dir_names_gone(struct tess_sb *s, u64 dir)
+{
+	if (!s || !s->sb)
+		return;
+	rcu_read_lock();
+	find_inode_rcu(s->sb, dir, dir_names_gone_cb, &dir);
+	rcu_read_unlock();
+}
+
+void tess_dir_mut_begin(struct tess_sb *s, u64 dir)
+{
+	atomic_inc_return(&s->dir_mut_busy[dir & (TESS_DIR_BUSY_BUCKETS - 1)]);
+	tess_dir_names_gone(s, dir);
+}
+
+void tess_dir_mut_end(struct tess_sb *s, u64 dir)
+{
+	tess_dir_names_gone(s, dir);
+	atomic_dec_return(&s->dir_mut_busy[dir & (TESS_DIR_BUSY_BUCKETS - 1)]);
 }
 
 static noinline int tess_d_revalidate_slow(struct inode *dir,
@@ -2090,7 +2108,8 @@ static noinline int tess_d_revalidate_slow(struct inode *dir,
 		return d_inode(d) != NULL;
 	if (tess_is_snapdir_ino(dir->i_ino))
 		return tess_snapdir_revalidate(dir, name, d);
-	if (READ_ONCE(d->d_time) == tess_dentry_gen(dir))
+	if (!tess_dir_mut_busy(dir) &&
+	    READ_ONCE(d->d_time) == tess_dentry_gen(dir))
 		return 1;
 	node = tess_dir_gate(s, dir, TESS_MODE_RO);
 	if (node) {
@@ -2112,8 +2131,12 @@ static noinline int tess_d_revalidate_slow(struct inode *dir,
 		kfree(op);
 		if (err > 0) {
 			inode = d_inode(d);
-			if (r.err == -ENOENT)
+			if (r.err == -ENOENT) {
+				if (!inode)
+					WRITE_ONCE(d->d_time,
+						   TESS_DENTRY_SHIPPED);
 				return !inode;
+			}
 			if (r.err)
 				return r.err;
 			if (!inode || inode->i_ino != r.attr.ino)
@@ -2172,7 +2195,8 @@ static int tess_d_revalidate(struct inode *dir, const struct qstr *name,
 {
 	struct inode *inode;
 
-	if (likely(dir && READ_ONCE(d->d_time) == tess_dentry_gen(dir) &&
+	if (likely(dir && !tess_dir_mut_busy(dir) &&
+		   READ_ONCE(d->d_time) == tess_dentry_gen(dir) &&
 		   !tess_is_snapdir_ino(dir->i_ino) &&
 		   (name->len != sizeof(TESS_SNAPDIR_NAME) - 1 ||
 		    memcmp(name->name, TESS_SNAPDIR_NAME,
