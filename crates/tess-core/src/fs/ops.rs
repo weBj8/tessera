@@ -1122,6 +1122,12 @@ impl<L: LockBackend> Fs<L> {
         self.geo.as_ref().map_or(0, |g| g.block_size() as u64)
     }
 
+    /// System subblock size (`sub_size = sys_block_size >> sub_shift`, 2 KiB
+    /// by default, §7.6).
+    pub fn sub_size(&self) -> u64 {
+        self.geo.as_ref().map_or(0, Geometry::sub_size)
+    }
+
     /// Whether per-file-system data block CRC32C (`INCOMPAT_DATA_CSUM`, §7.6)
     /// is enabled on this file system.
     pub fn has_data_csum(&self) -> bool {
@@ -8222,7 +8228,12 @@ impl<L: LockBackend> Fs<L> {
                 return Err(FsError::Inval);
             }
             if d.flags & inode::iflags::INLINE_DATA != 0 {
-                if logical != 0 || off != 0 || len > sys_bs || d.size > len {
+                if logical != 0
+                    || off != 0
+                    || len > sys_bs
+                    || d.size > len
+                    || (!c.has_subblocks && bs != sys_bs)
+                {
                     return Ok(None);
                 }
                 if let Some((_, saved_size)) = c.clear_inline_file(ino)? {

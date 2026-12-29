@@ -2889,6 +2889,14 @@ uint64_t tess_fs_block_size(const struct tess_fs *f);
 uint64_t tess_fs_sys_block_size(const struct tess_fs *f);
 
 /**
+ * File system subblock size (`2 KiB` by default, valid after mount).
+ *
+ * # Safety
+ * `f` must be live.
+ */
+uint64_t tess_fs_sub_size(const struct tess_fs *f);
+
+/**
  * Conservative lockless check of whether any snapshot may exist on `f`
  * (`1` if snapshots exist or mount state is uncertain, `0` if none exist;
  * §11.6, §16.1).

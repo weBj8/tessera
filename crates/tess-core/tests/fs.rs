@@ -10399,6 +10399,129 @@ fn write_cache_subblock_new_overwrite_and_crash_replay_preserves_siblings() {
     drive(&mut fs3, &mut d, |x| x.unmount(now())).unwrap();
 }
 
+/// Subblock-aligned HAWC pieces smaller than a 4 KiB page (2 KiB and 6 KiB)
+/// allocate exact subblock counts, pack 32 x 2 KiB files into one 64 KiB
+/// physical block, and allow 2 KiB in-place tail overwrites across crash
+/// replay (§8.6).
+#[test]
+fn write_cache_subblock_odd_subblock_packing_and_tail_overwrite() {
+    let mut d = Disks::new(&[64 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+    assert_eq!(fs.sub_size(), 2048);
+
+    // 1. Pack 32 x 2048 B files via HAWC: each allocates exactly 1 subblock
+    //    (4 x 512 B sectors) and all 32 pack into a single 64 KiB physical block.
+    let mut files = Vec::new();
+    let mut phys_blocks = BTreeSet::new();
+    for i in 0..32u8 {
+        let ino = create(
+            &mut fs,
+            &mut d,
+            ROOT,
+            &format!("p{i:02}"),
+            mode::S_IFREG | 0o644,
+        )
+        .unwrap();
+        let data: Vec<u8> = (0..2048)
+            .map(|j| i.wrapping_mul(37).wrapping_add(j as u8))
+            .collect();
+        let p = drive(&mut fs, &mut d, |x| x.log_data(ino, 0, &data))
+            .unwrap()
+            .expect("2 KiB subblock piece logged");
+        assert!(p.new_block && !p.zero_rest);
+        drive(&mut fs, &mut d, |x| {
+            x.setattr(
+                ino,
+                SetAttr {
+                    size: Some(2048),
+                    grow: true,
+                    ..Default::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+        let attr = drive(&mut fs, &mut d, |x| x.getattr(ino)).unwrap();
+        assert_eq!(
+            attr.blocks, 4,
+            "file {i} must use exactly 1 subblock (4 sectors)"
+        );
+        phys_blocks.insert((p.loc.disk, p.loc.off / 65_536));
+        files.push((ino, data));
+    }
+    assert_eq!(
+        phys_blocks.len(),
+        1,
+        "32 x 2 KiB HAWC files must pack into one 64 KiB physical block"
+    );
+
+    // 2. A 5000 B file clamped to 6144 B (3 subblocks = 12 sectors) followed by
+    //    a 2048 B in-place tail overwrite at offset 4096..6144.
+    let f5k = create(&mut fs, &mut d, ROOT, "f5k", mode::S_IFREG | 0o644).unwrap();
+    let mut buf6k = vec![0u8; 6144];
+    for (j, b) in buf6k[..5000].iter_mut().enumerate() {
+        *b = ((j * 13 + 7) & 0xff) as u8;
+    }
+    let p5k = drive(&mut fs, &mut d, |x| x.log_data(f5k, 0, &buf6k))
+        .unwrap()
+        .expect("6 KiB subblock piece logged");
+    assert!(p5k.new_block && !p5k.zero_rest);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f5k,
+            SetAttr {
+                size: Some(5000),
+                grow: true,
+                ..Default::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+    let attr5k = drive(&mut fs, &mut d, |x| x.getattr(f5k)).unwrap();
+    assert_eq!(
+        attr5k.blocks, 12,
+        "5000 B file must use exactly 3 subblocks (12 sectors)"
+    );
+    sync(&mut fs, &mut d);
+
+    // Crash before home writes and verify replay restores all 32 x 2 KiB files
+    // and the 5000 B file intact.
+    drop(fs);
+    let mut fs2 = d.mount(id, 0);
+    for (ino, data) in &files {
+        assert_eq!(&read_file(&mut fs2, &mut d, *ino), data);
+        assert_eq!(
+            drive(&mut fs2, &mut d, |x| x.getattr(*ino)).unwrap().blocks,
+            4
+        );
+    }
+    assert_eq!(read_file(&mut fs2, &mut d, f5k), buf6k[..5000]);
+
+    // In-place 2048 B overwrite of the tail subblock [4096..6144) of f5k hits HAWC.
+    let mut tail_patch = vec![0u8; 2048];
+    tail_patch[..904].fill(0x5E);
+    let p_ow = drive(&mut fs2, &mut d, |x| x.log_data(f5k, 4096, &tail_patch))
+        .unwrap()
+        .expect("2 KiB tail overwrite inside 6 KiB fragment logged");
+    assert!(!p_ow.new_block && !p_ow.zero_rest);
+    sync(&mut fs2, &mut d);
+
+    drop(fs2);
+    let mut fs3 = d.mount(id, 0);
+    let mut want5k = buf6k[..5000].to_vec();
+    want5k[4096..5000].fill(0x5E);
+    assert_eq!(read_file(&mut fs3, &mut d, f5k), want5k);
+    for (ino, data) in &files {
+        assert_eq!(&read_file(&mut fs3, &mut d, *ino), data);
+    }
+    let rep = drive(&mut fs3, &mut d, |x| x.fsck(false)).unwrap();
+    assert!(rep.clean(), "{:?}", rep.problems);
+    drive(&mut fs3, &mut d, |x| x.unmount(now())).unwrap();
+}
+
 /// Retiring a tight subblock fragment HAWC piece (`new_block = true,
 /// zero_rest = false`) must not force the next commit full (`FlushData`),
 /// because replay writes only the fragment's exact bytes (§8.6).

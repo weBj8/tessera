@@ -626,6 +626,7 @@ struct tess_sb {
 	char *name;			/* file system name (mount source) */
 	u64 block_size;
 	u64 sys_block_size;
+	u64 sub_size;
 	bool data_csum;			/* INCOMPAT_DATA_CSUM (§7.6) */
 	u32 rec_per_unit;		/* sub_size / inode_size, constant */
 	struct delayed_work sync_work;

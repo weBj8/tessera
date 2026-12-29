@@ -2116,6 +2116,18 @@ pub unsafe extern "C" fn tess_fs_sys_block_size(f: *const tess_fs) -> u64 {
         .map_or(0, Fs::sys_block_size)
 }
 
+/// File system subblock size (`2 KiB` by default, valid after mount).
+///
+/// # Safety
+/// `f` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_sub_size(f: *const tess_fs) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { fs_ref(f) }
+        .and_then(|f| f.fs.as_ref())
+        .map_or(0, Fs::sub_size)
+}
+
 /// Conservative lockless check of whether any snapshot may exist on `f`
 /// (`1` if snapshots exist or mount state is uncertain, `0` if none exist;
 /// §11.6, §16.1).

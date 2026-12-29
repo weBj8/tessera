@@ -58,7 +58,7 @@ queues kernel/vfs/file.c:wb_group_ship 3086efb07026dcda
 queues kernel/vfs/file.c:wb_group_work c51f1a47b02b6083
 queues kernel/vfs/file.c:tess_piece_home 6c39d1a28549906b
 queues kernel/vfs/file.c:piece_wake e6ebd9d1fee02c9e
-queues kernel/vfs/file.c:tess_wc_take 83b72937a200560a
+queues kernel/vfs/file.c:tess_wc_take 4eb03d2e09313d16
 queues kernel/vfs/file.c:tess_ioend_work 58f34a404bba59fb
 queues kernel/blk/disk.c:tess_commit_wait fbd6fb9987b7de8a
 queues kernel/blk/disk.c:tess_data_drain 7d736207ada17868
@@ -111,7 +111,7 @@ plock_failures kernel/vfs/super.c:tess_withdraw_mark c15d8db20c45d775
 plock_failures kernel/vfs/super.c:tess_leave b370ff9ae7e6ec3f
 plock_failures kernel/vfs/super.c:tess_withdraw_work ab49f384d04d2e85
 plock_failures kernel/vfs/super.c:tess_retire_withdrawn a69a516811e3b3c2
-plock_failures kernel/vfs/super.c:tess_fill_super 871079267d670923
+plock_failures kernel/vfs/super.c:tess_fill_super cef3deb65dfa0e1c
 plock_failures kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
 
 plock_order kernel/vfs/flock.c:plock_try fe04ffeb61c6244a

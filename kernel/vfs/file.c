@@ -4194,9 +4194,9 @@ static bool tess_wc_take(struct inode *inode, struct folio **fv, int nf,
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct xarray *pieces = &TESS_I(inode)->pieces;
-	u64 bs = s->block_size;
-	loff_t pos, size = i_size_read(inode);
-	size_t len = 0, off, cur;
+	u64 bs = s->block_size, sub = s->sub_size;
+	loff_t pos, size;
+	size_t span = 0, len, valid, off, cur;
 	struct tess_piece *p = NULL;
 	u8 new_blk = 0, zero_rest = 0;
 	void *buf = NULL;
@@ -4225,13 +4225,33 @@ static bool tess_wc_take(struct inode *inode, struct folio **fv, int nf,
 		}
 		folio_start_writeback(fv[k]);
 		folio_unlock(fv[k]);
-		len += folio_size(fv[k]);
+		span += folio_size(fv[k]);
 		taken++;
 	}
 	if (!taken)
 		return false;
 	pos = folio_pos(fv[0]);
 	off = pos % bs;
+	size = i_size_read(inode);
+	if (pos >= size || READ_ONCE(TESS_I(inode)->dead)) {
+		for (k = 0; k < taken; k++)
+			folio_end_writeback(fv[k]);
+		return false;
+	}
+	valid = min_t(u64, span, (u64)(size - pos));
+	if (valid < span)
+		len = sub ? round_up((u64)valid, sub) : span;
+	else
+		len = span;
+	/*
+	 * Stay inline for small files (in case size shrank after tess_wc_log),
+	 * and require subblock alignment within the taken folio span.
+	 */
+	if ((pos == 0 && size <= TESS_INLINE_MAX) ||
+	    !sub || (off & (sub - 1)) || len > span || (len & (sub - 1))) {
+		buf = tess_buf_get(s);
+		goto write;
+	}
 	tess_piece_wait_block(inode, pos / bs);
 	tess_unw_tail_wait(inode, pos / bs);
 	p = kzalloc(sizeof(*p), GFP_NOFS);
@@ -4251,17 +4271,16 @@ static bool tess_wc_take(struct inode *inode, struct folio **fv, int nf,
 		}
 		stored++;
 	}
-	cur = off;
-	for (k = 0; k < taken; k++) {
-		size_t fl = folio_size(fv[k]);
+	cur = 0;
+	for (k = 0; k < taken && cur < valid; k++) {
+		size_t fl = min_t(size_t, folio_size(fv[k]), valid - cur);
 
-		memcpy_from_folio(buf + cur, fv[k], 0, fl);
+		memcpy_from_folio(buf + off + cur, fv[k], 0, fl);
 		cur += fl;
 	}
 	/* Bytes past EOF go out as zeroes, as in write_batch. */
-	if (pos + len > size)
-		memset(buf + off + max_t(loff_t, size - pos, 0), 0,
-		       len - max_t(loff_t, size - pos, 0));
+	if (len > valid)
+		memset(buf + off + valid, 0, len - valid);
 	tess_lock(s);
 	err = tess_wc_log_once(s, inode->i_ino, inode->i_generation, pos,
 			       buf + off, len, &p->loc, &p->id, &new_blk,

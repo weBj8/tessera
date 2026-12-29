@@ -1066,6 +1066,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 							  &root));
 		s->block_size = tess_fs_block_size(s->fs);
 		s->sys_block_size = tess_fs_sys_block_size(s->fs);
+		s->sub_size = tess_fs_sub_size(s->fs);
 		s->data_csum = tess_fs_has_data_csum(s->fs) != 0;
 		{
 			u64 ru = 0;
