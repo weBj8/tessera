@@ -1704,7 +1704,9 @@ impl MetaRepair {
             let fs = self.fs[slot].as_mut().unwrap();
             while let Some(io) = fs.pop_io() {
                 if let IoReq::Copy { from, to, len, .. } = &io
-                    && *to == target_loc
+                    && to.disk == target_loc.disk
+                    && target_loc.off >= to.off
+                    && target_loc.off + (self.len as u64) <= to.off + *len
                 {
                     let data = self.disks.read(*from, *len as usize);
                     captured = Some((*to, data));
@@ -1722,10 +1724,8 @@ impl MetaRepair {
             }
         }
         self.fs[slot].as_mut().unwrap().set_locking(true);
-        self.repair_buf = Some(captured.unwrap_or_else(|| {
-            let other = if self.disk == 1 { 2 } else { 1 };
-            (target_loc, self.disks.read(self.locs[&other], self.len))
-        }));
+        self.repair_buf =
+            Some(captured.expect("Fs::repair_meta must emit IoReq::Copy covering target_loc"));
     }
 
     fn visit_write(&mut self) {
