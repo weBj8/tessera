@@ -70,6 +70,22 @@ queues kernel/vfs/file.c:tess_write_iter adbfec25561954c6
 queues kernel/vfs/file.c:tess_page_mkwrite 78cca5cb77a9a613
 queues kernel/vfs/file.c:tess_fallocate d71575354bae6e1e
 
+queues_barrier kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
+queues_barrier kernel/vfs/super.c:commit_unlocked_flushed 2275dd94966783f3
+queues_barrier kernel/vfs/super.c:tess_commit_work bc8b14b6de96caef
+queues_barrier kernel/net/call.c:tess_queue_revoke 17cff650f06cc6ac
+queues_barrier kernel/net/call.c:tess_queue_serve f89cfacfe4674d54
+
+queues_recovery kernel/net/call.c:tess_recover_work 2508238a7838f9ac
+queues_recovery kernel/net/call.c:tess_queue_recover 1d973f61a02eaa5c
+queues_recovery kernel/net/call.c:wait_nsd_fence 86b10362e2122a18
+queues_recovery kernel/net/call.c:nsd_fence_ask f07736b267da54a3
+queues_recovery kernel/net/call.c:fence_drain 7b33af23e7a8741a
+queues_recovery kernel/net/call.c:serve_settle 217104f37e69ef9a
+queues_recovery kernel/net/call.c:tess_serve_work a20f5a56b7595ae6
+queues_recovery kernel/net/call.c:tess_queue_serve f89cfacfe4674d54
+queues_recovery kernel/net/call.c:tess_queue_serve_fast b2ed2f921b29d9d1
+
 inode_reuse kernel/vfs/tok.c:tess_handle_revoke 7cc8240706704e0d
 inode_reuse kernel/vfs/tok.c:tess_icached_next 64457b570e453c06
 inode_reuse kernel/vfs/inode.c:drop_freed 5783f5102794db87

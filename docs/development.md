@@ -184,7 +184,8 @@ minutes (run it after changing a protocol or the code it models):
 - `simulate`: random runs of the model, checking its properties.
 - `exhaust`, `exhaust_handover`, `exhaust_recovery`, `exhaust_nsd_settle`,
   `exhaust_inode_reuse`, `exhaust_plocks`, `exhaust_plock_failures`,
-  `exhaust_plock_order`, `exhaust_writeback`, `exhaust_queues`, `exhaust_repair`: every state of
+  `exhaust_plock_order`, `exhaust_writeback`, `exhaust_queues`,
+  `exhaust_queues_barrier`, `exhaust_queues_recovery`, `exhaust_repair`: every state of
   a small instance, with TLC.
   `exhaust_long` visits larger instances of `handover.qnt`,
   `nsd_settle.qnt`, `queues.qnt` and `repair.qnt`; it takes many minutes and runs only when named.
@@ -210,7 +211,9 @@ minutes (run it after changing a protocol or the code it models):
 | `inode_reuse.qnt` (§9.4, §9.5, §10.4): two nodes and an inode number used three times; pages written back in steps (block looked up, bytes on the disk, marked written) while files are unlinked, freed, made anew, evicted, and tokens revoked or given back | `reuse` (which cached inodes are written, dropped or freed), `TokClient` (evicted inodes' tokens) | A file never shows bytes of another, no write is on its way to a freed block, the last write to a file is on the disk or its writer still holds the token, no open file is freed |
 | `repair.qnt` (§6.4, §12.3, §12.4, §12.4a, §12.7): a data or a metadata block with a copy on each of two disks that go down, miss writes and are repaired; up to three nodes, each learning of a disk's state by itself, one failing | `Fs` on in-memory disks (the data block): which copies a write goes to, stale bits, missed-update lists, write intents, what a repair visits and rewrites, a failed node's journal | Whatever copy a node may read has every write done; no recovery undoes a write that was done; a disk that is up has a copy to read |
 | `writeback.qnt` (§11.4): three writeback passes of one mount on two files, what each gathers, hands out and waits for, blocks partly dirty, groups marked written later | `writeback` (when a pass hands out its group, when it waits, what counts) | The passes never wait for each other for good |
-| `queues.qnt` (§8.6, §9.9, §11.4, §11.10): works on two nodes with one worker per queue: maps, blocks and marks, operations shipped to the other node, orphans freed for it, revokes of bytes and of metadata tokens, write-cache pieces, commits that need room in the log and a flush at the other node | `queues` (which queue a work goes to, what it may wait for, what a wait does, and the `Watch` that checks the module's own reports) | Something under way can always go on |
+| `queues.qnt` (§8.6, §9.9, §11.4, §11.10): works on two nodes with one worker per queue: maps, blocks and marks, operations shipped to the other node, orphans freed for it, revokes of bytes and of metadata tokens, write-cache pieces, commits that need room in the log and a flush at the other node, writers unpinning `Range` before orphan reap flush | `queues` (which queue a work goes to, what it may wait for, what a wait does, and the `Watch` that checks the module's own reports) | Something under way can always go on |
+| `queues_barrier.qnt` (§9.6, §11.10, §12.4): barrier token (`RevokeBarrier`), commits with missed-copy marks, metadata revokes, service works and flushes sharing `Queue::Service` on two nodes | `queues` (`queue`, `one_per_mount`, `may_wait`, `Watch`) | Barrier mutual exclusion holds and something under way can always go on |
+| `queues_recovery.qnt` (§11.10, §13.5, §14.4, §15.1): journal recovery, NSD view-drain fencing (`fence_drain`), `NsdSettle`, small/large NSD queues and background orphan freeing on two nodes | `queues` (`queue`, `Work::nsd`, `may_wait`, `Watch`) | Something under way can always go on |
 
 The exhaustive check proves nothing about the code, and the replay is a test,
 not a proof: together they show that the design is sound for small instances

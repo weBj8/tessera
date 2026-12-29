@@ -9,15 +9,16 @@
 #                       exhaust_recovery | exhaust_nsd_settle |
 #                       exhaust_inode_reuse | exhaust_plocks |
 #                       exhaust_plock_failures | exhaust_plock_order |
-#                       exhaust_writeback | exhaust_queues | exhaust_repair |
-#                       rules | replay |
+#                       exhaust_writeback | exhaust_queues |
+#                       exhaust_queues_barrier | exhaust_queues_recovery |
+#                       exhaust_repair | rules | replay |
 #                       exhaust_long (many minutes, not part of "every step")
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd ../.. && pwd)
 export no_proxy="${no_proxy:+$no_proxy,}localhost,127.0.0.1"
 
-specs=(tokens handover recovery nsd_settle inode_reuse plocks plock_failures plock_order writeback queues repair)
+specs=(tokens handover recovery nsd_settle inode_reuse plocks plock_failures plock_order writeback queues queues_barrier queues_recovery repair)
 # The module to check where it is not named as the file: an instance.
 declare -A main=([repair]=repairData)
 
@@ -69,6 +70,10 @@ exhaust_repair() {
 }
 # What works wait for on two nodes, files freed for one of them.
 exhaust_queues() { verify queues stepFew 8880; }
+# Barrier revokes, missed-copy commits, metadata revokes and service queue.
+exhaust_queues_barrier() { verify queues_barrier step 8886; }
+# Recovery, NSD view-drain fencing, NsdSettle and small/large NSD queues.
+exhaust_queues_recovery() { verify queues_recovery step 8887; }
 # The models turn on the rules they name: with these switched off, INVARIANT
 # has to break.
 broken() { # SPEC[:MODULE] INVARIANT PORT RULE...
@@ -103,6 +108,16 @@ rules() {
 		broken queues live $port $rule &
 		pids+=($!)
 	done
+	for rule in REVOKE_SKIPS_COMMIT REVOKE_SKIPS_MISSED BARRIER_ONE_PER_MOUNT NO_SERVICE_BARRIER FLUSHES_APART; do
+		port=$((port + 1))
+		broken queues_barrier live $port $rule &
+		pids+=($!)
+	done
+	for rule in RECOVER_APART FLUSH_OFF_NSD SERVICE_OFF_NSD ORPHANS_OFF_RECOVER; do
+		port=$((port + 1))
+		broken queues_recovery live $port $rule &
+		pids+=($!)
+	done
 	for rule in NONE_BEHIND MANAGER_WAITS RECORD_HOLDS BARRIER_LISTS INTENT_PAST_DOWN LISTED_FIRST LISTS_RECOVERING JOB_COMMITS MARKS_EXPIRE MANAGER_FIRST BEGIN_WAITS; do
 		port=$((port + 1))
 		broken repair:repairDataCrash safe $port $rule &
@@ -126,11 +141,11 @@ replay() {
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 steps=("$@")
-[ ${#steps[@]} -gt 0 ] || steps=(anchors simulate exhaust exhaust_handover exhaust_recovery exhaust_nsd_settle exhaust_inode_reuse exhaust_plocks exhaust_plock_failures exhaust_plock_order exhaust_writeback exhaust_queues exhaust_repair rules replay)
+[ ${#steps[@]} -gt 0 ] || steps=(anchors simulate exhaust exhaust_handover exhaust_recovery exhaust_nsd_settle exhaust_inode_reuse exhaust_plocks exhaust_plock_failures exhaust_plock_order exhaust_writeback exhaust_queues exhaust_queues_barrier exhaust_queues_recovery exhaust_repair rules replay)
 for s in "${specs[@]}"; do quint typecheck "$s.qnt"; done
 pids=()
 for s in "${steps[@]}"; do
-	case $s in anchors | simulate | exhaust | exhaust_handover | exhaust_recovery | exhaust_nsd_settle | exhaust_inode_reuse | exhaust_plocks | exhaust_plock_failures | exhaust_plock_order | exhaust_writeback | exhaust_queues | exhaust_repair | rules | exhaust_long | replay) ;; *) echo "unknown step $s" >&2; exit 2 ;; esac
+	case $s in anchors | simulate | exhaust | exhaust_handover | exhaust_recovery | exhaust_nsd_settle | exhaust_inode_reuse | exhaust_plocks | exhaust_plock_failures | exhaust_plock_order | exhaust_writeback | exhaust_queues | exhaust_queues_barrier | exhaust_queues_recovery | exhaust_repair | rules | exhaust_long | replay) ;; *) echo "unknown step $s" >&2; exit 2 ;; esac
 	("$s") >"$out/$s" 2>&1 &
 	pids+=($!)
 done
