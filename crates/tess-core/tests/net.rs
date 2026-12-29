@@ -4481,3 +4481,119 @@ fn dir_batch_call_and_reply_over_authenticated_transport() {
     assert_eq!(decoded.replies[0].attr.ino, 100);
     assert_eq!(decoded.replies[7].attr.ino, 107);
 }
+
+/// Below feature level 17 (`Member::boot == 0`), a node that fast-restarts
+/// with a new `boot_id` under the same `incarnation` and view epoch is caught
+/// on `Event::PeerUp` via `TokServer::saw_restart` (§15.2): a non-FSM token
+/// manager that observed the restart freezes the node and refuses to release
+/// it on an out-of-date `TokRecovered` notice from the FSM until the FSM asks
+/// about the restart (`TokFreezeWithdraw`).
+#[test]
+fn pre_fl17_same_incarnation_peer_up_saw_restart_ignores_stale_recovered() {
+    use tess_core::svc::FsRole;
+    use tess_proto::catalog::{Body, EXT_FS_ID};
+    use tess_proto::msg::TokRecovered;
+    use tess_proto::types::{Mode, TessErr, TokenKey};
+
+    let fs_id = [0x44; 16];
+    let key = TokenKey::InodeObj { ino: 68 };
+    let role = FsRole {
+        fs_id,
+        token_server: 1,
+        managers: vec![2],
+        slot_nodes: vec![3],
+        epoch: 1,
+    };
+
+    // 3 nodes at view epoch 1 with boot=0 (pre-FL17), incarnation=0.
+    // Node 1 = FSM, Node 2 = token manager for `key`, Node 3 = client.
+    let mut net = Net::new(3, 65536);
+    net.install(3, 1);
+    for n in &mut net.nodes {
+        n.update_roles(std::slice::from_ref(&role), &[]);
+    }
+    net.pump();
+
+    // Answer initial rebuild reports on nodes 1 and 2 (empty tables).
+    for _ in 0..4 {
+        for i in 0..3 {
+            for o in std::mem::take(&mut net.outs[i]) {
+                if let Out::Report { from, xid, .. } = o {
+                    net.nodes[i].take_report_mask(from, xid);
+                    net.nodes[i].tok_report_reply(from, xid, vec![], None, vec![], false, false);
+                }
+            }
+        }
+        net.pump();
+    }
+
+    // Node 3 acquires `key` in XW from token manager node 2.
+    net.nodes[2].tok_acquire(10, 0, fs_id, key, Mode::Xw);
+    net.pump();
+    let got = net.outs[2].drain(..).find_map(|o| match o {
+        Out::TokDone {
+            cookie: 10,
+            status,
+            mode,
+            ..
+        } => Some((status, mode)),
+        _ => None,
+    });
+    assert_eq!(got, Some((TessErr::Ok, Mode::Xw)));
+    assert!(!net.nodes[1].token_server().is_recovering(&fs_id, 3));
+
+    // Node 3 crashes and fast-restarts with a new boot_id, same incarnation=0,
+    // same view epoch 1 (pre-FL17), and reconnects to node 2 while cut off from
+    // FSM (node 1) so node 1 does NOT know about the restart yet.
+    net.hang_up(2);
+    net.nodes[2] = Services::new(Node::new([0x99; 16]));
+    net.cut = Some((0, 2)); // node 1 <-> node 3 cut; node 2 <-> node 3 connects
+    net.nodes[2].set_membership(view(3, 1, 3), net.now).unwrap();
+    net.nodes[2].update_roles(std::slice::from_ref(&role), &[]);
+    net.pump();
+    for _ in 0..4 {
+        net.now += PING_INTERVAL_NS;
+        for n in &mut net.nodes {
+            n.tick(net.now);
+        }
+        net.pump();
+    }
+
+    // Node 2 observed node 3's `PeerUp` with a changed boot_id under the same
+    // incarnation: it froze node 3 AND recorded `restarted` (`saw_restart`).
+    assert!(
+        net.nodes[1].token_server().is_recovering(&fs_id, 3),
+        "node 2 must freeze node 3 on boot_id change"
+    );
+
+    // An out-of-date `TokRecovered(3)` from FSM (node 1) — which has not asked
+    // node 2 about this restart — arrives at node 2. With `saw_restart`,
+    // `TokShard::told_recovered` sees `awaits_question == true` and keeps node 3
+    // frozen (refusing to release it prematurely).
+    let mut body = Body::TokRecovered(TokRecovered { node: 3, inc: 0 })
+        .encode()
+        .unwrap();
+    tess_proto::catalog::push_ext(&mut body, EXT_FS_ID, &fs_id).unwrap();
+    let (svc, code) = tess_proto::catalog::Op::TokRecovered.code();
+    net.nodes[0]
+        .node_mut()
+        .call(2, svc, code, &body, &[])
+        .unwrap();
+    net.pump();
+
+    assert!(
+        net.nodes[1].token_server().is_recovering(&fs_id, 3),
+        "stale TokRecovered must NOT release node 3 before FSM asks about its restart"
+    );
+
+    // Verify node 1 cannot acquire `key` while node 3 remains frozen.
+    net.nodes[0].tok_acquire(11, 0, fs_id, key, Mode::Xw);
+    net.pump();
+    let st = net.outs[0].drain(..).find_map(|o| match o {
+        Out::TokDone {
+            cookie: 11, status, ..
+        } => Some(status),
+        _ => None,
+    });
+    assert_eq!(st, Some(TessErr::Recovering));
+}

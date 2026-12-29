@@ -14,8 +14,9 @@ use quint_connect::*;
 use serde::Deserialize;
 use tess_core::svc::{FsRole, Out};
 use tess_core::tok::{Revoke, TokClient, shard_of_key};
-use tess_mbt::{Coverage, FS, Net, view};
+use tess_mbt::{Coverage, FS, Net, view_boot};
 use tess_proto::catalog::{Body, Op};
+use tess_proto::ctl::boot_tag;
 use tess_proto::frame::{Kind, RpcHeader};
 use tess_proto::types::{Mode, NodeId, TessErr, TokenKey};
 use tess_proto::wire::Wire;
@@ -80,9 +81,13 @@ impl View {
         (!self.out.contains(&n)).then(|| self.inc[&n])
     }
 
-    fn members(&self) -> Vec<(NodeId, u32)> {
+    fn members(&self) -> Vec<(NodeId, u32, u64)> {
         (1..=3)
-            .filter_map(|n| Some((n as NodeId, self.life(n)? as u32)))
+            .filter_map(|n| {
+                let inc = self.life(n)? as u32;
+                let tag = boot_tag(&[(10 * self.boot[&n] + n) as u8; 16]);
+                Some((n as NodeId, inc, tag))
+            })
             .collect()
     }
 }
@@ -316,7 +321,7 @@ impl Recovery {
         self.net.fast = self.traces.is_multiple_of(2);
         self.net.hold_if = Some(of_x);
         let role = self.role(1);
-        self.net.boot(&self.views[0].members(), &role);
+        self.net.boot_with(&self.views[0].members(), &role);
         self.pump();
         // The first tables: nobody holds anything, node 3's journal is clean.
         for m in 1..=3 {
@@ -342,24 +347,11 @@ impl Recovery {
         }
     }
 
-    /// Node `b` did not crash since the view of node `a`, if that knows it.
-    fn knows(&self, a: i64, b: i64) -> bool {
-        let at = self.net.epoch(a);
-        at == 0
-            || self.net.epoch(b) == 0
-            || self.views[at as usize - 1].life(b).is_none()
-            || self.views[at as usize - 1].boot[&b] == self.boot[&b]
-    }
-
-    /// One that crashed and is back is refused by those that take it for the
-    /// one before.
+    /// Nodes that have not heard of a later view keep their `seen_epoch` cleared.
+    /// Boot-tag mismatches between views are enforced by `Node::peer_boot_ok`
+    /// via real `Member::boot` tags rather than driver-side `net.apart`.
     fn part(&mut self) {
         self.net.apart.clear();
-        for (a, b) in [(1, 2), (1, 3), (2, 3)] {
-            if !self.knows(a, b) || !self.knows(b, a) {
-                self.net.apart.insert((a, b));
-            }
-        }
         self.net.unheard = (1..=3).filter(|n| !self.behind.contains(n)).collect();
     }
 
@@ -570,7 +562,7 @@ impl Recovery {
             self.pump();
         }
         let role = self.role(e);
-        let v = view(e, n as NodeId, &self.views[e as usize - 1].members());
+        let v = view_boot(e, n as NodeId, &self.views[e as usize - 1].members());
         self.net.prepare(n, &role);
         self.pump();
         self.net.install(v, &role);
@@ -893,4 +885,71 @@ fn recovery_follows_the_spec() -> impl Driver {
 )]
 fn recovery_follows_the_spec_once_more() -> impl Driver {
     driver()
+}
+
+/// Deterministic witness for `Services::void_notices`:
+/// FSM (node 1) recovers node 3 in view 2 and sends `TokRecovered(3, v2)` to
+/// manager node 2 while node 2 is rebuilding shard `"k"` (so node 2 queues
+/// `TokRecovered` in `held_requests`). Before node 1 answers node 2's report,
+/// node 3 mounts and withdraws again in view 2, starting a second recovery.
+/// When node 1 reports to node 2 with `3` in `k.nodes`, `note_recovery` must
+/// void the queued stale `TokRecovered`; otherwise `answer_held` replays it
+/// once node 2's rebuild finishes and prematurely unfreezes node 3.
+#[test]
+fn void_notices_drops_stale_recovered_witness() {
+    let mut d = driver();
+    d.init();
+    d.mount();
+
+    // V2: FSM=1, token manager moves to node 2; node 3 is still a member.
+    d.new_view(1, 2, 0, "");
+    d.install(1, 2);
+    d.install(2, 2);
+    d.install(X, 2);
+
+    // Node 2 collects reports from nodes 2 and 3, leaving only FSM (node 1)
+    // pending so node 2's rebuild stays open and holds incoming notices.
+    d.report(2, 2);
+    d.report(2, X);
+    assert!(d.waits_for(2, 1));
+
+    // Recovery #1 of node 3 in V2 (via withdraw): completes while node 2 is
+    // still awaiting node 1's report.
+    d.withdraw();
+    d.net.node(X).tok_withdraw(0, FS);
+    d.pump();
+    d.hear_withdraw(2);
+    d.start_replay(1);
+    d.hear_ack();
+    d.end_replay(1);
+
+    // Deliver the `TokRecovered` notice from Recovery #1 to rebuilding node 2:
+    // node 2 holds it in `held_requests` until FSM (node 1) reports.
+    d.beat();
+    assert!(d.waits_for(2, 1));
+    assert!(d.net.send_again(Op::TokRecovered, 1, 2, 2));
+    assert!(d.net.deliver_one(Op::TokRecovered, 1, 2, false));
+    d.pump();
+
+    // Recovery #2 of node 3 in the SAME view 2: node 3 remounts and withdraws
+    // again, so FSM (node 1) now has node 3 back in `recoveries(&FS)`.
+    d.mount();
+    d.withdraw();
+    d.net.node(X).tok_withdraw(0, FS);
+    d.pump();
+    d.hear_withdraw(2);
+    assert!(d.net.nodes[0].recoveries(&FS).contains(&(X as NodeId)));
+
+    // Now FSM (node 1) reports to node 2 with node 3 in `k.nodes`, finishing
+    // pending reports and triggering `answer_held()`. `note_recovery` must have
+    // voided the stale `TokRecovered` from Recovery #1 so it does not release
+    // node 3 during Recovery #2.
+    d.report(2, 1);
+    let s = Shared::from_driver(&d).unwrap();
+    let k = &s.shards[&(2, "k".into())];
+    assert!(k.pending.is_empty(), "rebuild should be complete: {k:?}");
+    assert!(
+        k.frozen,
+        "stale TokRecovered from Recovery #1 prematurely unfroze node 3 during Recovery #2"
+    );
 }

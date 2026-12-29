@@ -21,6 +21,12 @@ const TICK_NS: u64 = 1_000_000;
 
 /// A view of `epoch` as node `local` gets it; `members` with incarnations.
 pub fn view(epoch: i64, local: NodeId, members: &[(NodeId, u32)]) -> Membership {
+    let with_boot: Vec<_> = members.iter().map(|&(n, inc)| (n, inc, 0)).collect();
+    view_boot(epoch, local, &with_boot)
+}
+
+/// A view of `epoch` as node `local` gets it; `members` with `(node, incarnation, boot)`.
+pub fn view_boot(epoch: i64, local: NodeId, members: &[(NodeId, u32, u64)]) -> Membership {
     Membership {
         auth_key: [0; 32],
         node_privkey: [0; 32],
@@ -31,12 +37,12 @@ pub fn view(epoch: i64, local: NodeId, members: &[(NodeId, u32)]) -> Membership 
         local,
         members: members
             .iter()
-            .map(|&(node, incarnation)| Member {
+            .map(|&(node, incarnation, boot)| Member {
                 node,
                 tcp: Endpoint::v4([10, 0, 0, node as u8], 1191),
                 extra_tcp: Vec::new(),
                 incarnation,
-                boot: 0,
+                boot,
                 pubkey: [0; 32],
             })
             .collect(),
@@ -132,13 +138,19 @@ impl Net {
 
     /// Every node in its first view and connected, then the roles.
     pub fn boot(&mut self, members: &[(NodeId, u32)], role: &FsRole) {
+        let with_boot: Vec<_> = members.iter().map(|&(n, inc)| (n, inc, 0)).collect();
+        self.boot_with(&with_boot, role);
+    }
+
+    /// As [`Net::boot`], with per-member boot tags (`Member::boot`).
+    pub fn boot_with(&mut self, members: &[(NodeId, u32, u64)], role: &FsRole) {
         let now = self.now;
-        for &(n, _) in members {
-            let v = view(1, n, members);
+        for &(n, _, _) in members {
+            let v = view_boot(1, n, members);
             self.node(i64::from(n)).set_membership(v, now).unwrap();
         }
         assert!(self.pump().is_empty());
-        for &(n, _) in members {
+        for &(n, _, _) in members {
             self.node(i64::from(n))
                 .update_roles(std::slice::from_ref(role), &[]);
         }
