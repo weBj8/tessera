@@ -399,11 +399,13 @@ up() {
 check() {
 	local v
 	local n=${#VMS[@]} epoch deadline=$((SECONDS + 30)) ok
-	# The current configuration: the cluster may have changed since up.
-	vm "$BUILD_VM" "tess cluster show" >"$LOGS/cluster.toml"
-	epoch=$(sed -n 's/^epoch = //p' "$LOGS/cluster.toml")
 	while :; do
 		ok=1
+		# Refresh the expected epoch on every pass: a joining node's
+		# boot-id registration can advance epoch while nodes converge.
+		vm "$BUILD_VM" "tess cluster show" >"$LOGS/cluster.toml" 2>&1 || ok=0
+		epoch=$(sed -n 's/^epoch = //p' "$LOGS/cluster.toml")
+		[ -n "$epoch" ] || ok=0
 		for v in "${VMS[@]}"; do
 			vm "$v" "tess cluster status && tess node status" >"$LOGS/$v.status" 2>&1 || ok=0
 			grep -qF "voters [$(seq -s ', ' 1 "$n")]" "$LOGS/$v.status" || ok=0
