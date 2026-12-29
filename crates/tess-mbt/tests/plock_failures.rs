@@ -702,3 +702,64 @@ fn plock_failures_follow_the_spec() -> impl Driver {
         ..Failures::default()
     }
 }
+
+/// Deterministic witness for `plock_failures.qnt` `LET_IN_DROPS`:
+/// node 3 holds a lock and reports it to a rebuilding lock home (node 2),
+/// then crashes and is recovered by the FSM (node 1) while node 2's rebuild
+/// is still open (`pending` non-empty). When node 1 reports to node 2 at the
+/// view where node 3 returned, `TokShard::let_in` must drop node 3's stale
+/// pre-crash lock (`rb.stale`).
+#[test]
+fn let_in_drops_stale_plock_witness() {
+    let mut d = Failures::default();
+    d.init();
+    d.mount();
+    d.ask(true);
+    assert!(!d.locks[&X].all().is_empty());
+
+    // V2: lock home moves to node 2 while FSM stays node 1; node 3 reports its
+    // lock to node 2 while node 2's rebuild still awaits nodes 1 and 2.
+    d.new_view(1, 2, true);
+    d.install(2, 2);
+    d.report(2, X);
+    let s = Shared::from_driver(&d).unwrap();
+    assert!(s.shards[&(2, "k".into())].holders.contains(&X));
+    assert!(!s.shards[&(2, "k".into())].pending.is_empty());
+
+    // V3: node 3 crashes; V4: node 3 returns with a new incarnation.
+    d.new_view(1, 2, false);
+    d.new_view(1, 2, true);
+
+    // Node 2 steps V2 -> V3 (freezes X and marks `rb.stale` while rebuild stays
+    // open), then node 1 (FSM) moves to V3, recovers node 3, and both advance
+    // to V4 where node 3 is a member again and node 2 still awaits `{1, 2}`.
+    d.install(1, 2);
+    d.install(2, 3);
+    d.install(1, 3);
+    d.start_replay(1);
+    assert!(d.running.remove(&1));
+    d.net.node(1).recovered(FS, X as NodeId);
+    d.pump();
+    d.install(1, 4);
+    d.install(2, 4);
+    let before = Shared::from_driver(&d).unwrap();
+    let k_before = &before.shards[&(2, "k".into())];
+    assert!(k_before.frozen && k_before.holders.contains(&X));
+    assert!(k_before.pending.contains(&1) && k_before.pending.contains(&2));
+
+    // FSM (node 1) reports to node 2 that node 3 is not recovering: `let_in`
+    // must clear node 3's stale pre-crash lock while rebuild is still open.
+    d.report(2, 1);
+    let after = Shared::from_driver(&d).unwrap();
+    let k_after = &after.shards[&(2, "k".into())];
+    assert!(
+        !k_after.holders.contains(&X),
+        "stale pre-crash lock survived let_in during rebuild: {k_after:?}"
+    );
+    assert!(!k_after.frozen && k_after.pending == BTreeSet::from([2]));
+
+    // Finish rebuild on node 2 and verify node 1 can acquire the lock cleanly.
+    d.report(2, 2);
+    d.other_asks();
+    assert!(Shared::from_driver(&d).unwrap().other);
+}

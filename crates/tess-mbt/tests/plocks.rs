@@ -71,6 +71,8 @@ struct Plocks {
     homes: Vec<i64>,
     locks: BTreeMap<i64, HeldLocks>,
     reqs: BTreeMap<i64, Req>,
+    /// Per-node retry state kept across retries of one request.
+    tries: BTreeMap<i64, Tries>,
     /// The request of `reqs` that is on its way.
     sent: BTreeMap<i64, Sent>,
     /// Those nobody waits for, the oldest first.
@@ -163,6 +165,7 @@ impl Plocks {
             homes: vec![1],
             locks: (1..=2).map(|n| (n, HeldLocks::new())).collect(),
             reqs: (1..=2).map(|n| (n, idle())).collect(),
+            tries: (1..=2).map(|n| (n, Tries::default())).collect(),
             sent: BTreeMap::new(),
             late: BTreeMap::new(),
             ids: 0,
@@ -262,6 +265,7 @@ impl Plocks {
             assert_eq!(l.to_settle(68, 5), Some(lock(on)));
             self.cov.saw("settle");
         }
+        self.tries.insert(n, Tries::default());
         self.send(n, on, false);
     }
 
@@ -358,8 +362,8 @@ impl Plocks {
     }
 
     /// The try of `n` ended, and what its caller makes of it. Its answer, if it
-    /// comes, is for nobody.
-    fn ended(&mut self, n: i64, h: Heard) -> (Req, Tries) {
+    /// comes, is for nobody. `give_up`: this try exhausts patience (`silent_ms > limit_ms`).
+    fn ended(&mut self, n: i64, h: Heard, give_up: bool) -> (Req, Tries) {
         if let Some(cookie) = self.cookies.remove(&n) {
             self.net.node(n).cancel(cookie);
         }
@@ -367,17 +371,28 @@ impl Plocks {
             self.late.entry(n).or_default().push(s);
         }
         let r = self.reqs.insert(n, idle()).unwrap();
-        let mut t = Tries {
-            lost: r.lost,
-            silent_ms: 0,
+        let t = self.tries.entry(n).or_default();
+        assert_eq!(t.lost, r.lost);
+        let limit = t.silent_ms.saturating_add(2);
+        let took = if give_up { 3 } else { 1 };
+        let next = t.failed(h, false, took, limit);
+        let want = if h == Heard::Busy {
+            Next::Conflict
+        } else if give_up {
+            Next::GiveUp
+        } else {
+            Next::Again
         };
-        let next = t.failed(h, false, 1, 2);
-        assert_eq!(next == Next::Conflict, h == Heard::Busy);
-        (r, t)
+        assert_eq!(next, want);
+        let out = *t;
+        if give_up || h == Heard::Busy {
+            *t = Tries::default();
+        }
+        (r, out)
     }
 
     fn no_answer(&mut self, n: i64) {
-        let (r, t) = self.ended(n, Heard::Lost);
+        let (r, t) = self.ended(n, Heard::Lost, true);
         let l = self.locks.get_mut(&n).unwrap();
         assert!(l.gave_up(&lock(r.on), t.lost));
     }
@@ -391,7 +406,7 @@ impl Plocks {
                 Heard::Granted
             }
         };
-        let (r, t) = self.ended(n, h);
+        let (r, t) = self.ended(n, h, false);
         self.send(n, r.on, t.lost);
     }
 
@@ -405,6 +420,7 @@ impl Plocks {
         let phase = self.reqs[&n].phase.clone();
         if phase == "ok" && self.counts(n) {
             self.reqs.insert(n, idle());
+            self.tries.insert(n, Tries::default());
             return;
         }
         let h = match phase.as_str() {
@@ -415,7 +431,7 @@ impl Plocks {
             "busy" => Heard::Busy,
             _ => Heard::Refused,
         };
-        let (r, t) = self.ended(n, h);
+        let (r, t) = self.ended(n, h, true);
         if h == Heard::Refused && !r.on {
             self.cov.saw("unlock refused");
         }

@@ -90,8 +90,17 @@ impl Driver for Passes {
             join(p: i64) => self.place(p, Next::Join),
             alone(p: i64) => self.place(p, Next::Alone),
             passWaits(p: i64) => {
-                let n = self.next(p).0;
-                assert!(matches!(n, Next::WaitPass | Next::WaitMount | Next::WaitMarks), "{n:?}");
+                let s = &self.s.pass[&p];
+                let want = if s.pending >= i64::from(LIMITS.out) {
+                    Next::WaitPass
+                } else if self.s.inflight >= i64::from(LIMITS.out) {
+                    Next::WaitMount
+                } else {
+                    assert!(self.s.marks >= i64::from(LIMITS.marks));
+                    Next::WaitMarks
+                };
+                assert_eq!(self.next(p), (want, 0));
+                self.cov.saw(&format!("wait:{want:?}"));
             },
             written(o: Out, mark: bool) => {
                 self.take(&o);
@@ -198,6 +207,9 @@ fn writeback_follows_the_spec() -> impl Driver {
                 "join",
                 "alone",
                 "passWaits",
+                "wait:WaitPass",
+                "wait:WaitMount",
+                "wait:WaitMarks",
                 "written",
                 "toMark",
                 "marked",

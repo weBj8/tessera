@@ -265,12 +265,15 @@ impl Reuse {
         let e = self.next().unwrap();
         // The spec writes the pages back in steps of its own first.
         assert!(e.wb == 0 && !e.dirty);
-        let v = match visit(e.dead, Mode::Xw, Mode::Nl) {
-            Visit::WriteBack => visit_written(e.dead, Mode::Nl),
-            v => v,
-        };
-        let want = if e.dead { Visit::Discard } else { Visit::Drop };
-        assert_eq!(v, want);
+        let first = visit(e.dead, Mode::Xw, Mode::Nl);
+        if e.dead {
+            assert_eq!(first, Visit::Discard);
+            self.cov.saw("visitDiscard");
+        } else {
+            assert_eq!(first, Visit::WriteBack);
+            assert_eq!(visit_written(false, Mode::Nl), Visit::Drop);
+            self.cov.saw("visitDrop");
+        }
         self.s.visited = e.g;
     }
 
@@ -308,6 +311,8 @@ fn inode_reuse_follows_the_spec() -> impl Driver {
                 "take",
                 "revokeBegin",
                 "revokeVisit",
+                "visitDiscard",
+                "visitDrop",
                 "revokeEnd",
                 "note",
                 "shed",
