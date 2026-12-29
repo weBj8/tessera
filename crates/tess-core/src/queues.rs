@@ -509,6 +509,8 @@ mod tests {
             dir_op::FWRITTEN,
             dir_op::COMMIT,
             dir_op::CREATE,
+            dir_op::UNLINK,
+            dir_op::RENAME,
         ] {
             assert_eq!(op_work(op), Work::Op);
         }
@@ -516,6 +518,33 @@ mod tests {
             let range = waits_for(w).contains(&Work::RevokeRange);
             assert_eq!(range, w == Work::Reap, "{w:?}");
         }
+        // A shipped rename on `Op` waiting for `RevokeRange` would close the
+        // `Op -> RevokeRange -> Map/Block -> Op` cycle; `Watch` must reject it.
+        let mut watch = Watch::default();
+        assert_eq!(
+            watch.step(
+                1,
+                0,
+                Did::Started {
+                    work: Work::Op,
+                    id: 1,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            watch.step(
+                1,
+                1,
+                Did::Waits {
+                    on: Work::RevokeRange,
+                }
+            ),
+            Err(Wrong::Wait {
+                work: Work::Op,
+                on: Work::RevokeRange,
+            })
+        );
     }
 
     #[test]

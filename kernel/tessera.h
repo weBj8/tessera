@@ -1840,7 +1840,7 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   struct tess_attr *a, struct tess_attr *pa);
 int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		   u64 ndir, const struct qstr *nname, unsigned int flags,
-		   u64 moved, u64 victim, bool victim_reg, bool check,
+		   u64 moved, u64 victim, bool check,
 		   struct tess_ts now, const struct tess_dirop_tag *dedup,
 		   struct tess_ns_renamed *r);
 int tess_free_orphan(struct tess_sb *s, u64 ino, u32 gen);

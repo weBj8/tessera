@@ -1119,8 +1119,7 @@ static int serve_rename(struct tess_sb *s, const struct tess_dirop *op,
 		else if (err)
 			break;
 		err = tess_ns_rename(s, op->dir, name, op->dir, name2, flags,
-				     op->ino, v.ino, v.ino && S_ISREG(v.mode),
-				     true, op->now, dedup, rn);
+				     op->ino, v.ino, true, op->now, dedup, rn);
 		if (err != -ESTALE)
 			break;
 	}

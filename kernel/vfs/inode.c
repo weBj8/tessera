@@ -782,9 +782,10 @@ static int tess_ns_check(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 /*
  * Unlink (or rmdir) `name`, inode `ino`, from `dir`; *a: the inode after
- * (its link count), *pa the directory. `reg`: a regular file, whose range
- * token other nodes write back and drop first. `check`: fail with -ESTALE
- * unless `name` still names `ino` (a metanode runs what another node saw).
+ * (its link count), *pa the directory. `check`: fail with -ESTALE unless
+ * `name` still names `ino` (a metanode runs what another node saw). The
+ * file's data is left alone until orphan reaping takes its Range token in
+ * XW (§10.4).
  */
 int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 		   u64 ino, bool rmdir, bool check,
@@ -844,38 +845,36 @@ int tess_ns_remove(struct tess_sb *s, u64 dir, const struct qstr *name,
 
 /*
  * Rename `oname` in `odir` (inode `moved`) to `nname` in `ndir`, replacing
- * or exchanging with inode `victim` (0: none), a regular file if
- * `victim_reg`. `check` as for tess_ns_remove, for both names. The
- * attributes after: r->va the replaced inode (TESS_RENAME_REPLACED
- * returned), r->odir, r->ndir, r->moved, and r->victim when exchanged.
+ * or exchanging with inode `victim` (0: none). `check` as for
+ * tess_ns_remove, for both names. The attributes after: r->va the replaced
+ * inode (TESS_RENAME_REPLACED returned), r->odir, r->ndir, r->moved, and
+ * r->victim when exchanged.
+ *
+ * As with tess_ns_remove, a replaced regular file's Range token is not
+ * taken here: freeing its blocks later in orphan reaping takes Range(XW)
+ * first (§10.4). Taking Range(XW) here would make shipped renames (Work::Op
+ * on tm.dir_wq) wait on Work::RevokeRange, closing an Op -> RevokeRange ->
+ * Map/Block -> Op cycle (§11.10).
  */
 int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 		   u64 ndir, const struct qstr *nname, unsigned int flags,
-		   u64 moved, u64 victim, bool victim_reg, bool check,
+		   u64 moved, u64 victim, bool check,
 		   struct tess_ts now, const struct tess_dirop_tag *dedup,
 		   struct tess_ns_renamed *r)
 {
-	bool range = victim && victim_reg && !(flags & RENAME_EXCHANGE);
 	int err, ret = 0;
 
-	if (range) {
-		err = tess_tok_get(s, TESS_KEY_RANGE, victim, TESS_MODE_XW);
-		if (err)
-			return err;
-	}
 	if (!check) {
 		struct tess_op *op = tess_op_new(odir ^ ndir);
 		unsigned int nofs;
 
-		if (!op) {
-			err = -ENOMEM;
-			goto out;
-		}
+		if (!op)
+			return -ENOMEM;
 		tess_op_set_dedup(op, dedup);
 		err = tess_meta_begin_concurrent(s, TESS_MODE_XW, &nofs);
 		if (err) {
 			tess_op_free(op);
-			goto out;
+			return err;
 		}
 		ret = TESS_RUN_C(s, op, nofs,
 				 tess_fs_rename_c(s->fs, op, odir, oname->name,
@@ -908,11 +907,11 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 					 tess_fs_getattr(s->fs, victim, &r->victim));
 		tess_meta_end_concurrent(s, nofs);
 		tess_op_free(op);
-		goto out;
+		return err ? err : ret;
 	}
 	err = tess_meta_begin(s, TESS_MODE_XW);
 	if (err)
-		goto out;
+		return err;
 	err = tess_ns_check(s, odir, oname, moved);
 	if (!err)
 		err = tess_ns_check(s, ndir, nname, victim);
@@ -937,9 +936,6 @@ int tess_ns_rename(struct tess_sb *s, u64 odir, const struct qstr *oname,
 	if (!err && victim && (flags & RENAME_EXCHANGE))
 		err = TESS_RUN(s, tess_fs_getattr(s->fs, victim, &r->victim));
 	tess_meta_end(s);
-out:
-	if (range)
-		tess_tok_put(s, TESS_KEY_RANGE, victim);
 	return err ? err : ret;
 }
 
@@ -1489,8 +1485,7 @@ static int tess_rename(struct mnt_idmap *idmap, struct inode *odir,
 	}
 	err = tess_ns_rename(s, odir->i_ino, &od->d_name, ndir->i_ino,
 			     &nd->d_name, flags, moved->i_ino,
-			     victim ? victim->i_ino : 0,
-			     victim && S_ISREG(victim->i_mode), false,
+			     victim ? victim->i_ino : 0, false,
 			     tess_now(), NULL, &r);
 	if (err < 0)
 		return err;

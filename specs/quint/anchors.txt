@@ -42,7 +42,9 @@ queues kernel/vfs/file.c:wb_group_submit 901729935c86d0c6
 queues kernel/vfs/file.c:wb_group_finish f2eb4737c7d4066b
 queues kernel/vfs/file.c:tess_wb_work_fn 148791c6ed1216f2
 queues kernel/vfs/dir.c:tess_queue_dirop b0d76e9de2a04f72
+queues kernel/vfs/dir.c:serve_rename 00453c5ab6dd61ee
 queues kernel/vfs/dir.c:serve_file 656ac3a068993235
+queues kernel/vfs/inode.c:tess_ns_rename 2b14f6408cb8f782
 queues kernel/vfs/inode.c:tess_reap_here efe881ddfa9e1145
 queues kernel/net/call.c:tess_queue_revoke 17cff650f06cc6ac
 queues kernel/net/call.c:tess_queue_serve f89cfacfe4674d54
