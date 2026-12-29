@@ -23,13 +23,21 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.9 (`v1.9.2`, crate version `1.9.2`, feature level 17): a working
+Version 1.9 (`v1.9.3`, crate version `1.9.3`, feature level 17): a working
 subset of IBM Storage Scale for Linux hosts and clusters, at or above CephFS on
-the benchmarks. Tested on a three-node cluster of VMs (`tests/vm/harness.sh all`,
-chaos rounds, the pjdfstest POSIX compliance suite, lockdep/KASAN/KCSAN
-verification) up to 1.8.5. 1.9 has not run the VM tests yet; 1.9.2 passed all
-13 protocol models, all 33 rule checks, all 20 MBT replays, 566 unit tests,
-200-seed random recovery, the stack-frame check, and the module build:
+the benchmarks. Builds on `1.9.2` with three bugs caught and fixed by live
+three-node VM testing (fileset-delete orphan-reap and ID-reuse accounting,
+metanode/revoke/VFS stale-dentry and dircache invalidation, and HAWC EOF
+subblock clamping) plus a VM harness epoch-convergence refresh fix. `1.9.3`
+passed all workspace unit tests, `anchors.py check`, the stack-frame check, the
+`tessera.ko` module build, and the three-node VM suite (`deploy`, `cluster`,
+`stress`, `failover`, `copies`, `upgrade`, and `CHAOS_ROUNDS=2 chaos`, with
+zero `fsck` problems, clean `dmesg`, and zero violations / zero lost events
+under live-kernel `tess-tools check-trace`, including 2,285,889 traced works in
+`chaos`), carrying forward the full `1.9.2` formal check (13 Quint protocol
+models, 33 rule checks, 20 MBT replays). Full `tests/vm/release-check.sh`
+(`pjdfstest`, `xfstests`, long `chaos`, `bench`; last run up to 1.8.5 along
+with lockdep/KASAN/KCSAN) was not run for this release:
 
 - one POSIX file system mounted on every node at once, coherent across
   nodes: data, sizes and monotonic `ctime`, namespace operations (rename, hard
