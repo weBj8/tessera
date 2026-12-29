@@ -75,12 +75,33 @@ def digest(path, name):
 def by_hand():
     """Works queued without tess_queue(), which asks tess_core::queues."""
     ruled = re.compile(
-        r"queue(?:_delayed)?_work(?:_on)?\( ?tm\.(?:wb|dir|reap|range|flush|svc|nsd_\w+)_wq, ?&([\w.>-]+)")
-    # The daemon's preparation and the heartbeat: neither waits for a work.
-    own = {"pw->work", "tm.svc_hb_work"}
+        r"(?:queue(?:_delayed)?_work(?:_on)?|mod_delayed_work)\( ?"
+        r"tm\.(wb|io|dir|reap|range|flush|svc|recover|nsd_\w+|job|copy)_wq, ?&([\w.>\]\[-]+)")
+    # Explicit per-queue allowlist for non-blocking or one-per-mount/internal
+    # works outside tess_core::queues:
+    # - svc:  heartbeat increment (waits for nothing).
+    # - io:   periodic sync, alloc report, plock settle (each one per mount).
+    # - job:  mount maintenance (reap, shed, token reclaim, orphan scan,
+    #         mount prepare, unsettled NSD settle retries).
+    # - copy: per-disk flush and secondary replica copy writes.
+    own = {
+        ("svc", "tm.svc_hb_work"),
+        ("io", "s->sync_work"),
+        ("io", "s->alloc_work"),
+        ("io", "s->plock_work"),
+        ("job", "s->reap_work"),
+        ("job", "s->shed_work"),
+        ("job", "s->reclaim_work"),
+        ("job", "s->orphan_work"),
+        ("job", "pw->work"),
+        ("job", "u->work"),
+        ("copy", "d->flush_work"),
+        ("copy", "w[i].work"),
+    }
     return [f"  {p.relative_to(ROOT)}: {m.group(0)}: not queued by tess_queue()"
             for p in sorted((ROOT / "kernel").rglob("*.c"))
-            for m in ruled.finditer(bare(p.read_text())) if m.group(1) not in own]
+            for m in ruled.finditer(bare(p.read_text()))
+            if (m.group(1), m.group(2)) not in own]
 
 
 def main(args):

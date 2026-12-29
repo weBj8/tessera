@@ -852,15 +852,21 @@ static bool write_active(u32 from, u64 xid)
 static int serve_settle(u32 from, u64 xid)
 {
 	bool ok;
+	long left;
 
 	if (!serve_lock_room())
 		return -EAGAIN;
 	ok = tess_serving_refuse(tm.serving, from, xid,
 				 jiffies64_to_msecs(get_jiffies_64()));
 	spin_unlock(&tm.serve_lock);
+	if (!ok)
+		return -EAGAIN;
 	/* The sender asks again if it takes longer. */
-	return ok && wait_event_timeout(tm.serve_wq, !write_active(from, xid),
-					20 * HZ) ? 0 : -EAGAIN;
+	tess_waits(TESS_WORK_NSD_LARGE);
+	left = wait_event_timeout(tm.serve_wq, !write_active(from, xid),
+				  20 * HZ);
+	tess_goes(TESS_WORK_NSD_LARGE);
+	return left ? 0 : -EAGAIN;
 }
 
 static void serve_track_end(struct tess_serve *r)
@@ -912,7 +918,8 @@ static void fence_drain(const u32 *removed, u32 n_removed)
 	 * old tm.view to either enter tm.serving or finish. */
 	synchronize_rcu();
 	gen = serve_generation();
-	wait_event(tm.serve_wq, serves_drained(removed, n_removed, gen));
+	tess_wait_event(TESS_WORK_NSD_LARGE, tm.serve_wq,
+			serves_drained(removed, n_removed, gen));
 	spin_lock(&tm.serve_lock);
 	publish_fenced(tess_serving_drain_ended(tm.serving));
 	spin_unlock(&tm.serve_lock);
@@ -1590,10 +1597,12 @@ static int nsd_fence_ask(const struct tess_fs_server *srv, u32 local, u64 epoch)
 	if (srv->node != local)
 		return tess_nsd_call_once(srv->node, srv->nsd_id,
 					  TESS_SERVE_INFO, 0, NULL, 0, &sz);
+	tess_waits(TESS_WORK_SERVICE);
 	wait_event_timeout(tm.serve_wq,
 			   (u64)atomic64_read(&tm.fenced_epoch) >= epoch ||
 				   READ_ONCE(tm.stopping),
 			   msecs_to_jiffies(tess_tp.call_backoff_ms));
+	tess_goes(TESS_WORK_SERVICE);
 	return (u64)atomic64_read(&tm.fenced_epoch) >= epoch ? 0 : -EAGAIN;
 }
 

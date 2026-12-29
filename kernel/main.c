@@ -1136,7 +1136,8 @@ static void tess_prep_work_fn(struct work_struct *w)
  * disk server that already runs the next membership epoch, which this
  * node only installs after the mount requests (tesserad's order).
  * Waiting for the mount lock here held the epoch back until that I/O
- * timed out.
+ * timed out. Queued on tm.job_wq, never tm.svc_wq: tess_prep_work_fn()
+ * runs barrier and metadata transactions whose revokes run on tm.svc_wq.
  */
 void tess_prepare_changed(const void *blob, size_t len)
 {
@@ -1148,7 +1149,7 @@ void tess_prepare_changed(const void *blob, size_t len)
 	INIT_WORK(&pw->work, tess_prep_work_fn);
 	pw->len = len;
 	memcpy(pw->blob, blob, len);
-	queue_work(tm.svc_wq, &pw->work);
+	queue_work(tm.job_wq, &pw->work);
 }
 
 static void tess_svc_hb_fn(struct work_struct *w)
@@ -1371,8 +1372,11 @@ static int __init tessera_init(void)
 		err = -ENOMEM;
 		goto free_wq;
 	}
-	/* Block copy jobs: their own queues (§18.2), off the reclaim path. */
-	tm.job_wq = alloc_workqueue("tessera_job", WQ_UNBOUND, 0);
+	/* Background mount maintenance (reap, token shrinker, orphan reclaim,
+	 * mount preparation, unsettled NSD settle retries) and block copy jobs:
+	 * WQ_MEM_RECLAIM because the shrinker and low-space writes wait on it. */
+	tm.job_wq = alloc_workqueue("tessera_job",
+				    WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!tm.job_wq) {
 		destroy_workqueue(tm.copy_wq);
 		destroy_workqueue(tm.io_wq);

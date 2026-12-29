@@ -3,13 +3,13 @@
 
 nsd_settle kernel/net/call.c:serve_lock_room 42510f331b36a801
 nsd_settle kernel/net/call.c:tess_serve_work a20f5a56b7595ae6
-nsd_settle kernel/net/call.c:fence_drain 44b1dbb3d3f26b01
+nsd_settle kernel/net/call.c:fence_drain 7b33af23e7a8741a
 nsd_settle kernel/net/call.c:tess_fence_view 7d130ed3e2cf964f
 nsd_settle kernel/net/call.c:tess_fence_drain 21fa5ea1998fa040
 nsd_settle kernel/net/call.c:wait_nsd_fence 86b10362e2122a18
 nsd_settle kernel/ctl/genl.c:tess_set_membership f7b09dad6fe11f5a
 nsd_settle kernel/blk/disk.c:nsd_settle 5a024df705140b0b
-nsd_settle kernel/blk/disk.c:nsd_settle_or_defer c22e9edd58ff4022
+nsd_settle kernel/blk/disk.c:nsd_settle_or_defer 1391672868e8c9af
 nsd_settle kernel/main.c:lease_valid 444b2bd619ab52d2
 nsd_settle kernel/main.c:tess_local_io_enter ecb7274489203a7e
 nsd_settle kernel/main.c:tess_lease_self_fence e0dad0a9022a96ff
