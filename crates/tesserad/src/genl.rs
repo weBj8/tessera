@@ -121,6 +121,36 @@ pub struct Module {
     family: u16,
 }
 
+/// Maximum `TESS_A_BLOB` payload accepted by Linux generic netlink
+/// (`U16_MAX - NLA_HDRLEN`, `kernel/ctl/genl.c`). `neli 0.7.4` casts
+/// `nla_len` to `u16` without checking overflow, so payloads larger than this
+/// must be rejected before building the attribute.
+pub const MAX_BLOB_LEN: usize = u16::MAX as usize - 4;
+
+fn build_msg(cmd: Cmd, blob: Option<Vec<u8>>) -> Result<Genlmsghdr<Cmd, Attr>, Err> {
+    let mut attrs = GenlBuffer::new();
+    if let Some(b) = blob {
+        if b.len() > MAX_BLOB_LEN {
+            return Err(format!(
+                "netlink {cmd:?} payload is {} bytes, exceeds single-attribute limit of {MAX_BLOB_LEN} bytes",
+                b.len()
+            )
+            .into());
+        }
+        attrs.push(
+            NlattrBuilder::default()
+                .nla_type(AttrTypeBuilder::default().nla_type(Attr::Blob).build()?)
+                .nla_payload(Buffer::from(b))
+                .build()?,
+        );
+    }
+    Ok(GenlmsghdrBuilder::default()
+        .cmd(cmd)
+        .version(genl::VERSION)
+        .attrs(attrs)
+        .build()?)
+}
+
 impl Module {
     /// Connect to the loaded module; fails if `tessera.ko` is not loaded.
     pub fn open() -> Result<Self, Err> {
@@ -132,20 +162,7 @@ impl Module {
     }
 
     fn call(&self, cmd: Cmd, blob: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, Err> {
-        let mut attrs = GenlBuffer::new();
-        if let Some(b) = blob {
-            attrs.push(
-                NlattrBuilder::default()
-                    .nla_type(AttrTypeBuilder::default().nla_type(Attr::Blob).build()?)
-                    .nla_payload(Buffer::from(b))
-                    .build()?,
-            );
-        }
-        let msg = GenlmsghdrBuilder::default()
-            .cmd(cmd)
-            .version(genl::VERSION)
-            .attrs(attrs)
-            .build()?;
+        let msg = build_msg(cmd, blob)?;
         let recv = self.sock.send::<_, _, u16, Genlmsghdr<Cmd, Attr>>(
             self.family,
             NlmF::ACK,
@@ -358,5 +375,43 @@ impl Module {
             .call(Cmd::StatsGet, None)?
             .ok_or("STATS_GET reply without payload")?;
         Ok(NodeStatus::from_slice(&blob)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn no_blob_builds() {
+        let msg = build_msg(Cmd::StatsGet, None).unwrap();
+        assert!(
+            msg.attrs()
+                .get_attr_handle()
+                .get_attribute(Attr::Blob)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blob_at_max_len_fits() {
+        let msg = build_msg(Cmd::SetMembership, Some(vec![0u8; MAX_BLOB_LEN])).unwrap();
+        let handle = msg.attrs().get_attr_handle();
+        let attr = handle.get_attribute(Attr::Blob).unwrap();
+        assert_eq!(*attr.nla_len(), u16::MAX);
+        assert_eq!(attr.nla_payload().as_ref().len(), MAX_BLOB_LEN);
+    }
+
+    #[test]
+    fn oversized_blob_is_rejected() {
+        for len in [MAX_BLOB_LEN + 1, 71_104] {
+            let err = build_msg(Cmd::SetMembership, Some(vec![0u8; len])).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(&len.to_string()) && text.contains(&MAX_BLOB_LEN.to_string()),
+                "unexpected error text: {text}"
+            );
+        }
     }
 }
