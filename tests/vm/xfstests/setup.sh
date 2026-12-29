@@ -9,6 +9,7 @@
 set -euo pipefail
 X=/root/xfstests
 cd "$X"
+git checkout -- common/config common/rc
 # Plain-string mount sources (common/config) and the TEST/SCRATCH checks
 # of _require_test/_require_scratch (common/rc).
 sed -i 's/^\t9p|fuse|tmpfs|virtiofs|afs)$/\t9p|fuse|tmpfs|virtiofs|afs|tessera)/' common/config
@@ -21,10 +22,10 @@ if ! grep -q '^	tessera) # sized$' common/rc; then
 	grep -q '^	tessera) # sized$' common/rc
 fi
 # _scratch_unmount / _test_unmount: tessera mount sources are plain names,
-# not block device paths, so umount must target the mountpoint (as tmpfs/btrfs).
-if ! grep -q '^	tmpfs|tessera)$' common/rc; then
-	sed -i 's/^\ttmpfs)$/\ttmpfs|tessera)/' common/rc
-	grep -q '^	tmpfs|tessera)$' common/rc
+# not block device paths, so umount must target the mountpoint (as btrfs/tmpfs).
+if ! grep -q '^	btrfs|tessera)$' common/rc; then
+	perl -0pi -e 's#(_scratch_unmount\(\)\n\{\n\tcase "\$FSTYP" in\n\toverlay\)\n\t\t_overlay_scratch_unmount\n\t\t;;\n)\tbtrfs\)#${1}\tbtrfs|tessera)#' common/rc
+	grep -q '^	btrfs|tessera)$' common/rc
 fi
 if ! grep -q '"\$FSTYP" == "tessera"' common/rc; then
 	perl -0pi -e 's|(if \[ "\$FSTYP" == "overlay" \]; then\n\t\t_overlay_test_unmount\n)(\telse\n\t\t_unmount \$TEST_DEV)|$1\telif [ "\$FSTYP" == "tessera" ]; then\n\t\t_unmount \$TEST_DIR\n$2|' common/rc
