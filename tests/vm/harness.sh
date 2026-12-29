@@ -2117,6 +2117,9 @@ xfstests() {
 	[ -n "${XFSTESTS_BATCH:-}" ] || n=1
 	up
 	check >/dev/null
+	# xfstests shutdown tests (`godown`) manage umount/remount themselves;
+	# disable auto_remount so tesserad does not race _scratch_unmount.
+	vm "$BUILD_VM" "tess cluster set --auto-remount false >/dev/null"
 	rm -rf "$LOGS/xfstests"
 	for ((k = 0; k < n; k++)); do
 		xfstests_prep "${VMS[k]}" $((k + 1)) &
