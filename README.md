@@ -23,21 +23,25 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.9 (`v1.9.3`, crate version `1.9.3`, feature level 17): a working
+Version 1.9 (`v1.9.4`, crate version `1.9.4`, feature level 17): a working
 subset of IBM Storage Scale for Linux hosts and clusters, at or above CephFS on
-the benchmarks. Builds on `1.9.2` with three bugs caught and fixed by live
-three-node VM testing (fileset-delete orphan-reap and ID-reuse accounting,
-metanode/revoke/VFS stale-dentry and dircache invalidation, and HAWC EOF
-subblock clamping) plus a VM harness epoch-convergence refresh fix. `1.9.3`
-passed all workspace unit tests, `anchors.py check`, the stack-frame check, the
-`tessera.ko` module build, and the three-node VM suite (`deploy`, `cluster`,
-`stress`, `failover`, `copies`, `upgrade`, and `CHAOS_ROUNDS=2 chaos`, with
-zero `fsck` problems, clean `dmesg`, and zero violations / zero lost events
-under live-kernel `tess-tools check-trace`, including 2,285,889 traced works in
-`chaos`), carrying forward the full `1.9.2` formal check (13 Quint protocol
-models, 33 rule checks, 20 MBT replays). Full `tests/vm/release-check.sh`
-(`pjdfstest`, `xfstests`, long `chaos`, `bench`; last run up to 1.8.5 along
-with lockdep/KASAN/KCSAN) was not run for this release:
+the benchmarks. Builds on `1.9.3` with the bugs caught and fixed by the full
+`xfstests` generic-quick suite (HAWC `tess_wc_take()` extent-cache invalidation
+for `O_DIRECT` coherence, full-disk mount dirty-inode flush and dirty-budget
+release before preallocation, `grow`/inline `ctime` preservation across
+remounts, transactional `TxExtra::stale_recs` reporting, scaled `INODE_FILE`
+preallocation, `statfs.avail_blocks` metadata-reserve accounting, `O_DIRECT`
+`ENOSPC` flush/reap retry, and `xfstests` mountpoint-unmount / `auto_remount`
+harness handling). `1.9.4` passed all workspace unit tests (573), `anchors.py
+check`, `check_header`, `check_frames`, the `tessera.ko` module build, the full
+`xfstests` `generic -g quick` suite (all 33 batches across 3 VMs: 253 executed
+/ 253 passed / 397 skipped / 0 failures, clean `dmesg`), and carries forward
+the `1.9.3` `pjdfstest` POSIX suite (238 files, 8,798 assertions, clean `fsck`),
+three-node VM suite (`cluster`, `stress`, `failover`, `copies`, `upgrade`,
+`CHAOS_ROUNDS=2 chaos`, 2,285,889 traced works with zero `check-trace`
+violations), and full `1.9.2` formal verification (13 Quint protocol models, 33
+rule checks, 20 MBT replays). Long multi-run `chaos`, `bench`, and
+lockdep/KASAN/KCSAN runs (last run up to 1.8.5) were not run for this release:
 
 - one POSIX file system mounted on every node at once, coherent across
   nodes: data, sizes and monotonic `ctime`, namespace operations (rename, hard
