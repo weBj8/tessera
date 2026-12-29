@@ -4143,6 +4143,15 @@ uint8_t tess_fs_dirty_take(const struct tess_fs *f,
 void tess_fs_dirty_release(const struct tess_fs *f, uint64_t logical_blocks);
 
 /**
+ * Physical blocks currently accounted to this node's unreserved buffered-write
+ * dirty-data budget (§10.6). Safe under shared `meta_rwsem` read lock.
+ *
+ * # Safety
+ * `f` must be live with `meta_rwsem` held for read or write.
+ */
+uint64_t tess_fs_dirty_used(const struct tess_fs *f);
+
+/**
  * Whether another allocation report should be sent at once (a seed the
  * manager waits for, or more changes than one report carries).
  *

@@ -2100,6 +2100,9 @@ pub struct TxExtra {
     pub commit_first: bool,
     /// Partial-block zeroing queued after a `HAS_CSUM` clear commits (§7.6).
     pub post_zero: Vec<(Loc, Alts, u64)>,
+    /// Inodes allocated from a non-free/dirty record cleared in this
+    /// transaction (§7.5); drained into `Cache::stale_recs` only on commit.
+    pub stale_recs: Vec<u64>,
 }
 
 impl TxExtra {
@@ -2432,6 +2435,9 @@ impl Tx {
         for (key, d) in self.qdelta {
             cache.qpending.add(key, d);
         }
+        for ino in x.stale_recs {
+            cache.note_stale_rec(ino);
+        }
         Effects {
             zero: self.zero,
             post_zero: x.post_zero,
@@ -2732,6 +2738,9 @@ impl Tx {
         }
         for (key, d) in self.qdelta {
             cache.qpending.add(key, d);
+        }
+        for ino in x.stale_recs {
+            cache.note_stale_rec(ino);
         }
         Ok(Effects {
             zero: self.zero,

@@ -3154,11 +3154,17 @@ static void extcache_put(struct inode *inode, u64 blk,
 	if (!gen || tess_is_snap_ino(inode->i_ino) ||
 	    READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
 		return;
-	if (gen != tess_inode_ext_gen(inode))
+	if (gen != tess_inode_ext_gen(inode)) {
+		if (replace)
+			tess_extcache_invalidate(inode);
 		return;
+	}
 	down_write(&ti->ext_rwsem);
-	if (gen != tess_inode_ext_gen(inode))
+	if (gen != tess_inode_ext_gen(inode)) {
+		if (replace)
+			tess_extcache_invalidate(inode);
 		goto out;
+	}
 	if (ti->ext_gen != gen) {
 		ti->n_exts = 0;
 		ti->ext_gen = gen;

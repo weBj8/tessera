@@ -977,6 +977,9 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 end_wb:
 	if (tail_whole)
 		tess_unw_tail_end(inode);
+	tess_dirty_release_inode(inode, 1,
+				 !mapping_tagged(inode->i_mapping,
+						 PAGECACHE_TAG_DIRTY));
 	for (i = 0; i < n; i++) {
 		if (err)
 			mapping_set_error(inode->i_mapping, err);
@@ -1274,6 +1277,9 @@ static void tess_tail_ioend_done(struct tess_sb *s, struct tess_tail_ioend *te,
 		}
 	}
 	tess_unw_tail_end(inode);
+	tess_dirty_release_inode(inode, 1,
+				 !mapping_tagged(inode->i_mapping,
+						 PAGECACHE_TAG_DIRTY));
 	for (i = 0; i < te->n; i++) {
 		if (err)
 			mapping_set_error(inode->i_mapping, err);
@@ -3746,6 +3752,30 @@ void tess_dirty_release_inode(struct inode *inode, u64 blocks, bool drain_all)
 }
 
 /*
+ * Synchronously flush all dirty inodes on `sb` so buffered pages covered by
+ * the node's unreserved dirty-data budget materialize on disk before a
+ * preallocation or direct write can consume their promised free blocks (§10.6).
+ * Uses `down_read_trylock(&sb->s_umount)` to respect `s_umount -> sb_writers`
+ * lock ordering; callers must drop `inode_lock` and `Range` pins first.
+ */
+static void tess_flush_dirty_sb(struct super_block *sb)
+{
+	if (down_read_trylock(&sb->s_umount)) {
+		sync_inodes_sb(sb);
+		up_read(&sb->s_umount);
+	}
+}
+
+static bool tess_dirty_used_any(struct tess_sb *s)
+{
+	unsigned int nofs = tess_rd_lock(s);
+	u64 used = tess_fs_dirty_used(s->fs);
+
+	tess_rd_unlock(s, nofs);
+	return used > 0;
+}
+
+/*
  * Space for a buffered write (or mmap store) of [pos, pos + len). Blocks
  * are allocated at writeback, which cannot report ENOSPC to the writer:
  * unreserved buffered writes draw against this node's cluster-coordinated
@@ -3756,13 +3786,13 @@ void tess_dirty_release_inode(struct inode *inode, u64 blocks, bool drain_all)
  * that have space (len, or less at ENOSPC), or an error.
  *
  * Called with the inode locked (for write_iter) and its range token pinned in
- * XW. Never waits for the orphan reaper while Range is pinned (§9.5, §10.4):
- * if queued orphans should be flushed first (`tess_reap_unpin`), sets
- * `*need_reap = true` and returns 0 so the caller drops its locks/pin, runs
- * tess_reap_flush(), and retries.
+ * XW. Never waits for the orphan reaper or superblock writeback while Range is
+ * pinned (§9.5, §10.4, §10.6): sets `*need_reap` or `*need_sync` and returns 0
+ * so the caller drops its locks/pin, flushes, and retries.
  */
 static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len,
-				bool reaped, bool *need_reap)
+				bool reaped, bool *need_reap,
+				bool synced_dirty, bool *need_sync)
 {
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	struct tess_inode *ti = TESS_I(inode);
@@ -3826,6 +3856,16 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len,
 			tess_dirty_release_inode(inode, 0, true);
 	}
 
+	/*
+	 * Flush any other inodes' unreserved dirty pages on this mount before
+	 * synchronously preallocating new blocks, so preallocation cannot steal
+	 * free blocks promised to another dirty inode (§10.6).
+	 */
+	if (!synced_dirty && tess_dirty_used_any(s)) {
+		*need_sync = true;
+		return 0;
+	}
+
 	if (tess_reap_unpin(tess_reap_pending(s), reaped)) {
 		*need_reap = true;
 		return 0;
@@ -3860,7 +3900,7 @@ static ssize_t tess_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 start, end;
-	bool reaped = false;
+	bool reaped = false, synced_dirty = false;
 	ssize_t ret;
 	tess_fg_touch();
 
@@ -3939,11 +3979,19 @@ again:
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);
 	if (!ret && !(iocb->ki_flags & IOCB_DIRECT)) {
-		bool need_reap = false;
+		bool need_reap = false, need_sync = false;
 		ssize_t room = tess_write_space(inode, iocb->ki_pos,
 						iov_iter_count(from), reaped,
-						&need_reap);
+						&need_reap, synced_dirty,
+						&need_sync);
 
+		if (need_sync) {
+			inode_unlock(inode);
+			range_put_bytes(inode, TESS_MODE_XW, start, end);
+			tess_flush_dirty_sb(inode->i_sb);
+			synced_dirty = true;
+			goto again;
+		}
 		if (need_reap) {
 			inode_unlock(inode);
 			range_put_bytes(inode, TESS_MODE_XW, start, end);
@@ -3963,6 +4011,22 @@ again:
 				     &done);
 		if (!done)
 			ret = tess_dio(iocb, from, true);
+		if (ret == -ENOSPC) {
+			if (!synced_dirty && tess_dirty_used_any(s)) {
+				inode_unlock(inode);
+				range_put_bytes(inode, TESS_MODE_XW, start, end);
+				tess_flush_dirty_sb(inode->i_sb);
+				synced_dirty = true;
+				goto again;
+			}
+			if (tess_reap_unpin(tess_reap_pending(s), reaped)) {
+				inode_unlock(inode);
+				range_put_bytes(inode, TESS_MODE_XW, start, end);
+				tess_reap_flush(s);
+				reaped = true;
+				goto again;
+			}
+		}
 		inode_unlock(inode);
 		if (ret == -EIOCBQUEUED)
 			return ret;
@@ -4006,7 +4070,7 @@ static vm_fault_t tess_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	struct tess_sb *s = TESS_SB(inode->i_sb);
-	bool reaped = false;
+	bool reaped = false, synced_dirty = false;
 	vm_fault_t ret;
 	int err;
 
@@ -4015,11 +4079,18 @@ again:
 	if (err)
 		return vmf_error(err);
 	{
-		bool need_reap = false;
+		bool need_reap = false, need_sync = false;
 		ssize_t room = tess_write_space(
 			inode, folio_pos(page_folio(vmf->page)),
-			folio_size(page_folio(vmf->page)), reaped, &need_reap);
+			folio_size(page_folio(vmf->page)), reaped, &need_reap,
+			synced_dirty, &need_sync);
 
+		if (need_sync) {
+			tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+			tess_flush_dirty_sb(inode->i_sb);
+			synced_dirty = true;
+			goto again;
+		}
 		if (need_reap) {
 			tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
 			tess_reap_flush(s);
@@ -4288,6 +4359,7 @@ static bool tess_wc_take(struct inode *inode, struct folio **fv, int nf,
 	if (!err && p->id) {
 		if (new_blk)
 			tess_statcache_invalidate(inode);
+		tess_extcache_invalidate(inode);
 		p->ep = tess_wr_begin(s);
 		atomic_inc(&s->data_pending);
 	}
@@ -4298,6 +4370,9 @@ static bool tess_wc_take(struct inode *inode, struct folio **fv, int nf,
 		kfree(p);
 		goto write;
 	}
+	tess_dirty_release_inode(inode, 1,
+				 !mapping_tagged(inode->i_mapping,
+						 PAGECACHE_TAG_DIRTY));
 	if (new_blk) {
 		xa_lock(pieces);
 		WRITE_ONCE(p->new_block, true);
@@ -4683,7 +4758,7 @@ static long tess_fallocate(struct file *file, int mode, loff_t off,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size, b, last, n;
 	loff_t end, pos, next;
-	bool reaped = false;
+	bool reaped = false, synced_dirty = false;
 	int err;
 
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE |
@@ -4743,6 +4818,14 @@ again:
 		err = tess_fs_statfs(s->fs, &st);
 		tess_unlock(s);
 		if (!err && need_blks > st.free_blocks + have_blks) {
+			if (!synced_dirty && tess_dirty_used_any(s)) {
+				filemap_invalidate_unlock(mapping);
+				inode_unlock(inode);
+				tess_tok_put(s, TESS_KEY_RANGE, inode->i_ino);
+				tess_flush_dirty_sb(inode->i_sb);
+				synced_dirty = true;
+				goto again;
+			}
 			if (tess_reap_unpin(tess_reap_pending(s), reaped)) {
 				filemap_invalidate_unlock(mapping);
 				inode_unlock(inode);

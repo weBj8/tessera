@@ -5197,6 +5197,19 @@ pub unsafe extern "C" fn tess_fs_dirty_release(f: *const tess_fs, logical_blocks
     }
 }
 
+/// Physical blocks currently accounted to this node's unreserved buffered-write
+/// dirty-data budget (§10.6). Safe under shared `meta_rwsem` read lock.
+///
+/// # Safety
+/// `f` must be live with `meta_rwsem` held for read or write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_dirty_used(f: *const tess_fs) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { fs_shared(f) }
+        .and_then(|f| f.fs.as_ref())
+        .map_or(0, |x| x.dirty_budget_state().0)
+}
+
 /// Whether another allocation report should be sent at once (a seed the
 /// manager waits for, or more changes than one report carries).
 ///

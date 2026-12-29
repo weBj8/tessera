@@ -296,9 +296,9 @@ const ALLOC_REPORT_MAX: usize = 4096;
 /// free space (§10.6), and every data block needs its share of the
 /// indirect blocks above it (a level-1 block maps `ptrs_per_ind` of them,
 /// a level-2 block that many level-1 blocks, ...).
-fn avail_blocks(free: u64, bs: usize) -> u64 {
+fn avail_blocks(free: u64, bs: usize, reserve: u64) -> u64 {
     let per = tess_format::inode::ptrs_per_ind(bs) as u64;
-    let n = free.saturating_sub(super::alloc::RESERVE_BLOCKS);
+    let n = free.saturating_sub(reserve);
     let data = n.saturating_sub(n.div_ceil(per + 1));
     let mut upper = 0;
     let mut span = per;
@@ -4001,7 +4001,16 @@ impl<L: LockBackend> Fs<L> {
         if let Some(t) = mtime {
             d.mtime = t;
         }
-        d.ctime = super::mono_ctime(d.ctime, ctime.unwrap_or(now));
+        d.ctime = match ctime {
+            Some(ct) => {
+                if (ct.sec, ct.nsec) > (d.ctime.sec, d.ctime.nsec) {
+                    ct
+                } else {
+                    d.ctime
+                }
+            }
+            None => super::mono_ctime(d.ctime, now),
+        };
         d.change_count += 1;
         c.put_inode(ino, &d)?;
         let rec = c.rec_mut(ino)?;
@@ -6275,7 +6284,11 @@ impl<L: LockBackend> Fs<L> {
     ) -> Result<Attr, FsError> {
         let mut d = c.inode_gen(ino, s.expected_gen)?;
         let mut s = s;
+        let mut grow_changed = false;
         if s.grow {
+            if s.size.is_some_and(|x| x > d.size) {
+                grow_changed = true;
+            }
             s.size = s.size.map(|x| x.max(d.size));
             let later = |t: Option<Ts>, old: Ts| {
                 t.map(|t| {
@@ -6286,6 +6299,16 @@ impl<L: LockBackend> Fs<L> {
                     }
                 })
             };
+            if s.mtime
+                .is_some_and(|t| (t.sec, t.nsec) > (d.mtime.sec, d.mtime.nsec))
+            {
+                grow_changed = true;
+            }
+            if s.ctime
+                .is_some_and(|t| (t.sec, t.nsec) > (d.ctime.sec, d.ctime.nsec))
+            {
+                grow_changed = true;
+            }
             s.mtime = later(s.mtime, d.mtime);
             s.ctime = later(s.ctime, d.ctime);
         }
@@ -6341,8 +6364,19 @@ impl<L: LockBackend> Fs<L> {
             && s.ctime.is_none()
             && s.flags.is_none();
         if !atime_only {
-            d.ctime = super::mono_ctime(d.ctime, s.ctime.unwrap_or(now));
-            d.change_count += 1;
+            if s.grow {
+                if grow_changed {
+                    d.ctime = match s.ctime {
+                        Some(ct) if (ct.sec, ct.nsec) > (d.ctime.sec, d.ctime.nsec) => ct,
+                        Some(_) => d.ctime,
+                        None => super::mono_ctime(d.ctime, now),
+                    };
+                    d.change_count += 1;
+                }
+            } else {
+                d.ctime = super::mono_ctime(d.ctime, s.ctime.unwrap_or(now));
+                d.change_count += 1;
+            }
         }
         c.put_inode(ino, &d)?;
         if let Some((from, cap)) = zero_inline_from
@@ -7968,6 +8002,7 @@ impl<L: LockBackend> Fs<L> {
             .alloc
             .with_mgr(|m| m.free_blocks())
             .unwrap_or(self.alloc.free_blocks() + self.alloc.n_quarantined());
+        let reserve = geo.pool0_meta_reserve().max(super::alloc::RESERVE_BLOCKS);
         Ok(StatFs {
             block_size: geo.block_size() as u64,
             blocks: geo
@@ -7977,7 +8012,7 @@ impl<L: LockBackend> Fs<L> {
                 .map(|d| d.n_blocks)
                 .sum(),
             free_blocks: free,
-            avail_blocks: avail_blocks(free, geo.block_size()),
+            avail_blocks: avail_blocks(free, geo.block_size(), reserve),
             files: geo.max_ino(),
             free_files: geo
                 .max_ino()
@@ -9925,7 +9960,8 @@ pub(super) fn init_record<L: LockBackend>(c: &mut Ctx<'_, L>, ino: u64) -> Resul
         // (§7.5), then build the record without reading stale bytes.
         let region_end = (ino / u64::from(tess_format::inomap::INOS_PER_REGION) + 1)
             * u64::from(tess_format::inomap::INOS_PER_REGION);
-        let last = (lb + IFILE_GROW).min(region_end.div_ceil(ipb));
+        let spec_grow = (c.pool0_meta_free_estimate() / 512).clamp(1, IFILE_GROW);
+        let last = (lb + spec_grow).min(region_end.div_ceil(ipb));
         let end = grow_inode_file(c, lb, last)?;
         let mut f = c.inode(sysino::INODE_FILE)?;
         f.size = f.size.max(end * c.geo.block_size() as u64);
@@ -9965,7 +10001,7 @@ pub(super) fn init_record<L: LockBackend>(c: &mut Ctx<'_, L>, ino: u64) -> Resul
             o.flags = 0;
             o.xattr_len = 0;
             inode::write_record(rec, ino, &o)?;
-            c.cache.note_stale_rec(ino);
+            c.tx.x().stale_recs.push(ino);
         }
     }
     Ok(gen_)

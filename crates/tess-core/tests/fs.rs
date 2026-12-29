@@ -11302,3 +11302,133 @@ fn fileset_delete_linked_dependent_without_quotas_refuses_unreaped_orphans() {
     let rep = drive(&mut fs, &mut d, |x| x.fsck(false)).unwrap();
     assert!(rep.clean(), "{:?}", rep.problems);
 }
+
+#[test]
+fn grow_setattr_and_inline_write_preserve_exact_ctime() {
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+    let t0 = Ts {
+        sec: 1_700_000_000,
+        nsec: 100,
+    };
+    let f = drive(&mut fs, &mut d, |x| {
+        x.create(
+            ROOT,
+            b"f003",
+            NewInode {
+                mode: mode::S_IFREG | 0o644,
+                ..NewInode::default()
+            },
+            t0,
+        )
+    })
+    .unwrap()
+    .ino;
+
+    let t1 = Ts {
+        sec: 1_700_000_000,
+        nsec: 500,
+    };
+    let wrote = drive(&mut fs, &mut d, |x| {
+        x.write_inline(f, 0, b"aaa\n", 4, Some(t1), Some(t1), t1)
+    })
+    .unwrap();
+    assert!(wrote);
+    let a1 = drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap();
+    assert_eq!(a1.ctime, t1);
+
+    // Repeating a grow flush with identical (size, mtime, ctime) — as
+    // write_inode_live does at unmount — must not advance ctime by +1 ns.
+    let t_later = Ts {
+        sec: 1_700_000_010,
+        nsec: 999,
+    };
+    let a2 = drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(4),
+                mtime: Some(t1),
+                ctime: Some(t1),
+                grow: true,
+                ..Default::default()
+            },
+            t_later,
+        )
+    })
+    .unwrap();
+    assert_eq!(a2.ctime, t1, "no-op grow flush must not bump ctime");
+    assert_eq!(a2.mtime, t1);
+    assert_eq!(a2.size, 4);
+
+    // Same-timestamp inline writeback preserves exact VFS ctime too.
+    let wrote2 = drive(&mut fs, &mut d, |x| {
+        x.write_inline(f, 0, b"bbb\n", 4, Some(t1), Some(t1), t_later)
+    })
+    .unwrap();
+    assert!(wrote2);
+    assert_eq!(drive(&mut fs, &mut d, |x| x.getattr(f)).unwrap().ctime, t1);
+}
+
+#[test]
+fn small_fs_ifile_growth_stays_within_one_percent_and_avail_respects_meta_reserve() {
+    // 256 MiB FS: creating a file in a new region must not consume > 1% of
+    // free space for speculative INODE_FILE growth (generic/015).
+    let mut d = Disks::new(&[256 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let free0 = fs.statfs().unwrap().free_blocks;
+    let f = create(&mut fs, &mut d, ROOT, "fill", mode::S_IFREG | 0o644).unwrap();
+    drive(&mut fs, &mut d, |x| x.unlink(ROOT, b"fill", false, now())).unwrap();
+    drive(&mut fs, &mut d, |x| x.free_inode(f)).unwrap();
+    drive(&mut fs, &mut d, |x| x.sync()).unwrap();
+    let free2 = fs.statfs().unwrap().free_blocks;
+    let lost = free0.saturating_sub(free2);
+    assert!(
+        lost * 100 < free0,
+        "speculative INODE_FILE growth consumed {lost} / {free0} blocks (>1%)"
+    );
+
+    // Larger single-pool FS: statfs.avail_blocks must deduct pool0_meta_reserve
+    // so fallocating up to avail_blocks succeeds without hitting pool0_meta_reserve.
+    let mut d2 = Disks::new(&[1024 * MB]);
+    let id2 = d2.mkfs(1);
+    let mut fs2 = d2.mount(id2, 0);
+    let f2 = create(&mut fs2, &mut d2, ROOT, "big", mode::S_IFREG | 0o644).unwrap();
+    let st = fs2.statfs().unwrap();
+    let meta_rsv = (1024 * MB / 65536) / 64; // 256 blocks on 1 GiB
+    assert!(
+        st.avail_blocks <= st.free_blocks.saturating_sub(meta_rsv),
+        "avail_blocks ({}) must leave pool0_meta_reserve ({meta_rsv}) below free_blocks ({})",
+        st.avail_blocks,
+        st.free_blocks
+    );
+    let mut b = 0;
+    while b < st.avail_blocks {
+        let n = (st.avail_blocks - b).min(256);
+        drive(&mut fs2, &mut d2, |x| x.alloc_range(f2, b, n)).unwrap();
+        b += n;
+    }
+}
+
+#[test]
+fn rolled_back_tx_does_not_leak_stale_rec_warning() {
+    use tess_core::fs::cache::{Cache, Tx};
+    use tess_core::sync::CellLock;
+
+    let cache = Cache::<CellLock>::new(1024 * 1024);
+    let mut tx = Tx::default();
+    tx.x().stale_recs.push(42);
+    // Aborted / rolled-back transaction must NOT surface in Cache::take_stale_rec.
+    tx.discard(&cache);
+    assert_eq!(cache.take_stale_rec(), None);
+
+    // Committed transaction DOES surface in Cache::take_stale_rec.
+    let mut tx2 = Tx::default();
+    tx2.x().stale_recs.push(42);
+    let _ = tx2.apply(&cache);
+    assert_eq!(cache.take_stale_rec(), Some(42));
+    assert_eq!(cache.take_stale_rec(), None);
+}

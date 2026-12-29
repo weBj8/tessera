@@ -20,6 +20,16 @@ if ! grep -q '^	tessera) # sized$' common/rc; then
 	perl -0pi -e 's|(\tbcachefs\)\n\t\t\$MKFS_BCACHEFS_PROG \$MKFS_OPTIONS --fs_size)|\ttessera) # sized\n\t\t\${MKFS_PROG} -t \$FSTYP --size \$fssize \$SCRATCH_DEV\n\t\t;;\n$1|' common/rc
 	grep -q '^	tessera) # sized$' common/rc
 fi
+# _scratch_unmount / _test_unmount: tessera mount sources are plain names,
+# not block device paths, so umount must target the mountpoint (as tmpfs/btrfs).
+if ! grep -q '^	tmpfs|tessera)$' common/rc; then
+	sed -i 's/^\ttmpfs)$/\ttmpfs|tessera)/' common/rc
+	grep -q '^	tmpfs|tessera)$' common/rc
+fi
+if ! grep -q '"\$FSTYP" == "tessera"' common/rc; then
+	perl -0pi -e 's|(if \[ "\$FSTYP" == "overlay" \]; then\n\t\t_overlay_test_unmount\n)(\telse\n\t\t_unmount \$TEST_DEV)|$1\telif [ "\$FSTYP" == "tessera" ]; then\n\t\t_unmount \$TEST_DIR\n$2|' common/rc
+	grep -q '"\$FSTYP" == "tessera"' common/rc
+fi
 # locktest: newer glibc defines F_GETDELEG without struct delegation,
 # which locktest.c only declares when F_GETDELEG is missing.
 if ! grep -q '^#if 1 /\* tessera \*/$' src/locktest.c; then

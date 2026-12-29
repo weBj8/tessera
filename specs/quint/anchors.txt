@@ -58,17 +58,17 @@ queues kernel/vfs/file.c:wb_group_ship 3086efb07026dcda
 queues kernel/vfs/file.c:wb_group_work c51f1a47b02b6083
 queues kernel/vfs/file.c:tess_piece_home 6c39d1a28549906b
 queues kernel/vfs/file.c:piece_wake e6ebd9d1fee02c9e
-queues kernel/vfs/file.c:tess_wc_take 4eb03d2e09313d16
+queues kernel/vfs/file.c:tess_wc_take c5283e78f3260efb
 queues kernel/vfs/file.c:tess_ioend_work 58f34a404bba59fb
 queues kernel/blk/disk.c:tess_commit_wait fbd6fb9987b7de8a
 queues kernel/blk/disk.c:tess_data_drain 7d736207ada17868
 queues kernel/vfs/super.c:commit_unlocked_flushed 2275dd94966783f3
 queues kernel/vfs/inode.c:reap_one bdd07e75985c9f40
 queues kernel/vfs/inode.c:tess_reap_flush bf987269ed938f94
-queues kernel/vfs/file.c:tess_write_space db1a478369cfea0e
-queues kernel/vfs/file.c:tess_write_iter adbfec25561954c6
-queues kernel/vfs/file.c:tess_page_mkwrite 78cca5cb77a9a613
-queues kernel/vfs/file.c:tess_fallocate d71575354bae6e1e
+queues kernel/vfs/file.c:tess_write_space f974523335b4e19f
+queues kernel/vfs/file.c:tess_write_iter d773a23f8f4c9030
+queues kernel/vfs/file.c:tess_page_mkwrite cbaaae859100a659
+queues kernel/vfs/file.c:tess_fallocate b901295aa34e524c
 
 queues_barrier kernel/vfs/tok.c:tess_handle_revoke 0a3ffbf561054169
 queues_barrier kernel/vfs/super.c:commit_unlocked_flushed 2275dd94966783f3
@@ -94,7 +94,7 @@ inode_reuse kernel/vfs/inode.c:reap_one bdd07e75985c9f40
 inode_reuse kernel/vfs/inode.c:tess_evict_inode 2ac35c869ef6d5f8
 inode_reuse kernel/vfs/inode.c:drain_evict_ring b4342111636db064
 inode_reuse kernel/vfs/inode.c:match_with_pages f034ca13060ce1e3
-inode_reuse kernel/vfs/file.c:write_batch b9f440dd39e83472
+inode_reuse kernel/vfs/file.c:write_batch 71016fb981bf92df
 inode_reuse kernel/vfs/file.c:tess_file_open f9fde91ab7c68a83
 
 plocks kernel/vfs/flock.c:plock_try fe04ffeb61c6244a
