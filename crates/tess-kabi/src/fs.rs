@@ -2934,6 +2934,54 @@ pub unsafe extern "C" fn tess_fs_map_range(
     )
 }
 
+/// Map `first..first + n` whole blocks with an optional trailing tail subblock
+/// (`tail_bytes > 0` for `first + n - 1`, §11.4), exclusive fallback.
+///
+/// # Safety
+/// `f` must be live; `loc` and `unwritten` must hold `n` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_range_tail(
+    f: *mut tess_fs,
+    ino: u64,
+    expected_gen: u32,
+    first: u64,
+    n: u32,
+    tail_bytes: u32,
+    loc: *mut tess_loc,
+    unwritten: *mut bool,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(f) = (unsafe { fs(f) }) else {
+        return TESS_EINVAL;
+    };
+    if n == 0 || n as usize > TESS_MAP_RANGE_MAX || split_view(ino).1.is_some() {
+        return TESS_EINVAL;
+    }
+    result(
+        f.fs()
+            .and_then(|x| x.map_range_tail_copies_gen(ino, expected_gen, first, n, tail_bytes)),
+        |v| {
+            for (i, (l, a, bytes, u)) in v.iter().enumerate() {
+                // SAFETY: caller contract (`n` entries, `v` has `n`).
+                unsafe {
+                    put(
+                        loc.add(i),
+                        tess_loc {
+                            disk: l.disk,
+                            len: *bytes,
+                            off: l.off,
+                            alt: copies(a),
+                            ino,
+                            logical: first + i as u64,
+                        },
+                    );
+                    put(unwritten.add(i), *u);
+                }
+            }
+        },
+    )
+}
+
 /// `tess_fs_map_range` for another node's writeback (§9.9): the file's
 /// metanode maps the blocks an `FMAP` asks for without journaling their
 /// write intents, which the writer journals itself
@@ -5210,17 +5258,34 @@ pub unsafe extern "C" fn tess_fs_dirty_used(f: *const tess_fs) -> u64 {
         .map_or(0, |x| x.dirty_budget_state().0)
 }
 
-/// Whether another allocation report should be sent at once (a seed the
-/// manager waits for, or more changes than one report carries).
+/// Whether the next `AllocReport` requires a full disk map recount under
+/// exclusive `meta_rwsem` (false during steady-state reporting, §10.7).
+/// Safe under shared `meta_rwsem` read lock.
 ///
 /// # Safety
-/// `f` must be live.
+/// `f` must be live with `meta_rwsem` held for read or write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tess_fs_alloc_report_due(f: *mut tess_fs) -> u8 {
+pub unsafe extern "C" fn tess_fs_alloc_needs_recount(f: *const tess_fs) -> u8 {
     // SAFETY: caller contract.
     u8::from(
-        unsafe { fs(f) }
-            .and_then(|f| f.fs().ok())
+        unsafe { fs_shared(f) }
+            .and_then(|f| f.fs.as_ref())
+            .is_some_and(Fs::alloc_needs_recount),
+    )
+}
+
+/// Whether another allocation report should be sent at once (a seed the
+/// manager waits for, or more changes than one report carries).
+/// Safe under shared `meta_rwsem` read lock.
+///
+/// # Safety
+/// `f` must be live with `meta_rwsem` held for read or write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_alloc_report_due(f: *const tess_fs) -> u8 {
+    // SAFETY: caller contract.
+    u8::from(
+        unsafe { fs_shared(f) }
+            .and_then(|f| f.fs.as_ref())
             .is_some_and(|x| x.alloc_report_due()),
     )
 }
@@ -11237,6 +11302,70 @@ pub unsafe extern "C" fn tess_fs_map_range_c(
                         tess_loc {
                             disk: l.disk,
                             len: bs,
+                            off: l.off,
+                            alt: copies(a),
+                            ino,
+                            logical: first + i as u64,
+                        },
+                    );
+                    put(unwritten.add(i), *u);
+                }
+            }
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// Concurrent `&Fs` `map_range_tail` (§11.2, §11.4).
+///
+/// # Safety
+/// `f` live under shared read lock; `op` live; `loc` and `unwritten` writable for `n`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tess_fs_map_range_tail_c(
+    f: *const tess_fs,
+    op: *mut tess_op,
+    ino: u64,
+    expected_gen: u32,
+    first: u64,
+    n: u32,
+    tail_bytes: u32,
+    loc: *mut tess_loc,
+    unwritten: *mut bool,
+) -> i32 {
+    if n == 0 || n as usize > TESS_MAP_RANGE_MAX || split_view(ino).1.is_some() {
+        return TESS_EINVAL;
+    }
+    // SAFETY: caller contract.
+    let ((_, x), Some(op)) = (
+        match unsafe { concurrent_fs(f) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        unsafe { op_mut(op) },
+    ) else {
+        return TESS_EINVAL;
+    };
+    op.op.view = None;
+    match x.map_range_tail_copies_concurrent_gen(
+        &mut op.op,
+        ino,
+        expected_gen,
+        first,
+        n,
+        tail_bytes,
+        true,
+    ) {
+        Ok((_, over)) if !over.is_empty() => TESS_NEED_EXCL,
+        Ok((v, _)) => {
+            for (i, (l, a, bytes, u)) in v.iter().enumerate() {
+                // SAFETY: caller contract (`n` entries).
+                unsafe {
+                    put(
+                        loc.add(i),
+                        tess_loc {
+                            disk: l.disk,
+                            len: *bytes,
                             off: l.off,
                             alt: copies(a),
                             ino,

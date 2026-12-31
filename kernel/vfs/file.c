@@ -61,6 +61,21 @@ static u32 tess_block_need_bytes(u64 bs, u64 blk, u64 end_pos)
 	return (u32)(end_pos - base);
 }
 
+void tess_ioend_kick(struct tess_sb *s, bool immediate)
+{
+	int pending = atomic_read(&s->ioend_blocks);
+	u32 ms;
+	unsigned long delay;
+
+	if (immediate && pending == 0)
+		return;
+	ms = tess_wb_ioend_delay_ms(pending > 0 ? (u32)pending : 0,
+				    immediate ||
+				    atomic_read(&s->ioend_sync_waiters) > 0);
+	delay = ms ? msecs_to_jiffies(ms) : 0;
+	tess_queue_delayed(TESS_WORK_MARK, &s->ioend_work, delay);
+}
+
 static void tess_unw_tail_wait(struct inode *inode, u64 blk)
 {
 	struct tess_inode *ti = TESS_I(inode);
@@ -68,6 +83,7 @@ static void tess_unw_tail_wait(struct inode *inode, u64 blk)
 
 	if (likely(!atomic_read(&ti->unw_tail_busy)))
 		return;
+	tess_ioend_kick(s, true);
 	tess_wait_event(TESS_WORK_MARK, s->ioend_wq,
 			!atomic_read(&ti->unw_tail_busy) ||
 			READ_ONCE(ti->unw_tail_blk) != blk);
@@ -80,6 +96,7 @@ static void tess_unw_tail_wait_any(struct inode *inode)
 
 	if (likely(!atomic_read(&ti->unw_tail_busy)))
 		return;
+	tess_ioend_kick(s, true);
 	tess_wait_event(TESS_WORK_MARK, s->ioend_wq,
 			!atomic_read(&ti->unw_tail_busy));
 }
@@ -921,7 +938,7 @@ static int write_batch(struct inode *inode, struct folio **f, int n, void *buf)
 			spin_lock(&s->ioend_lock);
 			list_add_tail(&te->list, &s->tail_ioends);
 			spin_unlock(&s->ioend_lock);
-			tess_queue(TESS_WORK_MARK, &s->ioend_work);
+			tess_ioend_kick(s, false);
 			return 0;
 		}
 	}
@@ -1008,13 +1025,6 @@ end_wb:
  * commit); groups of 32 made that a third of a 3-node shared-file write.
  */
 #define TESS_WB_GROUP TESS_MAP_RANGE_MAX
-/*
- * Blocks of a group that follow each other on every copy's disk go out
- * as one write of up to TESS_WB_RUN blocks (1 MiB, the NSD request
- * limit): one 64 KiB write per block kept a stream at about half the
- * disk's speed.
- */
-#define TESS_WB_RUN 16
 
 /*
  * One writeback pass: its blocks in flight. Allocated, with a reference
@@ -1064,6 +1074,8 @@ struct tess_wb_group {
 	int n;
 	u32 ep;				/* write epoch counted in (§12.4a) */
 	u32 meta;			/* mapped by this metanode (FMAP), 0: here */
+	u32 tail_bytes;			/* >0: works[n-1] is a trailing tail subblock */
+	bool tail_held;			/* holds ti->unw_tail_busy for works[n-1] */
 	struct inode *inode;		/* wb_group_work's */
 	struct work_struct work;	/* wb_group_work */
 	struct list_head ioend;		/* s->ioends */
@@ -1188,6 +1200,10 @@ static void wb_group_done(struct tess_wb_group *g, struct inode *inode,
 				err = k;
 		}
 	}
+	if (g->tail_held) {
+		tess_unw_tail_end(inode);
+		g->tail_held = false;
+	}
 	tess_dirty_release_inode(inode, g->n,
 				 !mapping_tagged(inode->i_mapping,
 						 PAGECACHE_TAG_DIRTY));
@@ -1237,7 +1253,7 @@ static void wb_group_finish(struct tess_wb_group *g, struct inode *inode)
 	spin_lock(&s->ioend_lock);
 	list_add_tail(&g->ioend, &s->ioends);
 	spin_unlock(&s->ioend_lock);
-	tess_queue(TESS_WORK_MARK, &s->ioend_work);
+	tess_ioend_kick(s, false);
 }
 
 static void tess_tail_ioend_done(struct tess_sb *s, struct tess_tail_ioend *te,
@@ -1290,7 +1306,8 @@ static void tess_tail_ioend_done(struct tess_sb *s, struct tess_tail_ioend *te,
 
 void tess_ioend_work(struct work_struct *w)
 {
-	struct tess_sb *s = container_of(w, struct tess_sb, ioend_work);
+	struct tess_sb *s = container_of(to_delayed_work(w), struct tess_sb,
+					 ioend_work);
 
 	for (;;) {
 		LIST_HEAD(batch);
@@ -1357,21 +1374,24 @@ static void tess_wb_work_fn(struct work_struct *w)
 
 	if (g) {
 		int k = max(ww->run, 1), j;
+		bool is_tail = g->tail_bytes > 0 && k == 1 &&
+			       ww->idx == g->n - 1;
 		size_t len = 0;
 		void *rbuf = buf;
-
 		void *va = NULL;
 		u32 np = 0;
 
 		/*
 		 * A run of blocks, one write: straight from its folios when
 		 * every copy is local (as write_batch), else through one
-		 * buffer.
+		 * pooled buffer (runbuf for multi-block runs). Trailing tail
+		 * subblocks always go through `buf` so past-EOF bytes are
+		 * zeroed in the copy, never in the folio.
 		 */
-		if (tess_loc_local(s, &ww->loc))
+		if (!is_tail && tess_loc_local(s, &ww->loc))
 			va = run_map(g, ww->idx, k, s->block_size, &np);
 		if (!va && k > 1) {
-			rbuf = kvmalloc(k * s->block_size, GFP_NOFS);
+			rbuf = tess_runbuf_get(s);
 			if (!rbuf) {
 				k = 1;	/* each block of the run alone, below */
 				rbuf = buf;
@@ -1379,6 +1399,41 @@ static void tess_wb_work_fn(struct work_struct *w)
 		}
 		if (!va && !rbuf) {
 			err = -ENOMEM;
+		} else if (is_tail) {
+			loff_t size = i_size_read(inode);
+			loff_t pos = folio_pos(ww->f[0]);
+			size_t io_len;
+
+			tess_piece_wait_block(inode, g->first + ww->idx);
+			for (i = 0; i < ww->n; i++) {
+				size_t fl = folio_size(ww->f[i]);
+
+				memcpy_from_folio(rbuf + len, ww->f[i], 0, fl);
+				if (pos + (loff_t)(len + fl) > size) {
+					size_t z = max_t(loff_t,
+							 size - pos - (loff_t)len,
+							 0);
+
+					memset(rbuf + len + z, 0, fl - z);
+				}
+				len += fl;
+			}
+			io_len = g->unwritten[ww->idx] ? ww->loc.len :
+				 min_t(size_t, len, ww->loc.len);
+			if (io_len > len)
+				memset(rbuf + len, 0, io_len - len);
+			if (g->unwritten[ww->idx] && !g->meta) {
+				if (s->data_csum && io_len == s->block_size)
+					g->csum[ww->idx] =
+						tess_crc_castagnoli((const u8 *)rbuf,
+								    s->block_size);
+				err = tess_loc_write_unwritten(s, &ww->loc,
+							       rbuf, io_len);
+			} else {
+				atomic64_inc(&TESS_I(inode)->fdata_seq);
+				err = tess_loc_rw(s, &ww->loc, rbuf, io_len,
+						  true);
+			}
 		} else {
 			bool all_unw = true;
 
@@ -1412,7 +1467,7 @@ static void tess_wb_work_fn(struct work_struct *w)
 		}
 		folios_unmap(va, np);
 		if (rbuf && rbuf != buf)
-			kvfree(rbuf);
+			tess_runbuf_put(s, rbuf);
 		tess_buf_put(s, buf);
 		for (j = 0; j < k; j++)
 			g->works[ww->idx + j]->err = err;
@@ -1488,6 +1543,8 @@ static bool loc_follows(const struct tess_loc *a, const struct tess_loc *b,
 {
 	int j;
 
+	if (a->len != bs || b->len != bs)
+		return false;
 	if (b->disk != a->disk || b->off != a->off + bs)
 		return false;
 	for (j = 0; j < ARRAY_SIZE(a->alt); j++) {
@@ -1571,9 +1628,13 @@ static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 		loc = NULL;
 		goto mapped;
 	}
-	tess_unw_tail_wait_any(inode);
+	/* When this group holds `unw_tail_busy` for its own trailing tail
+	 * subblock, no other tail is active on `inode`. */
+	if (!g->tail_held)
+		tess_unw_tail_wait_any(inode);
 	loc = kmalloc_array(TESS_WB_GROUP, sizeof(*loc), GFP_NOFS);
-	err = loc ? wb_group_ship(s, inode, g, loc) : -ENOMEM;
+	err = !loc ? -ENOMEM :
+	      g->tail_bytes ? 0 : wb_group_ship(s, inode, g, loc);
 	if (err == 1) {
 		err = 0;
 	} else if (!err) {
@@ -1589,21 +1650,44 @@ static void wb_group_map(struct inode *inode, struct tess_wb_group *g)
 			tess_op_free(op);
 			goto mapped;
 		}
-		err = TESS_RUN_C(s, op, nofs,
-				 tess_fs_map_range_c(s->fs, op, inode->i_ino,
-						     inode->i_generation,
-						     g->first, g->n, loc,
-						     g->unwritten),
-				 tess_fs_map_range(s->fs, inode->i_ino,
-						   inode->i_generation,
-						   g->first, g->n, loc,
-						   g->unwritten));
+		if (g->tail_bytes)
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_map_range_tail_c(s->fs, op,
+								  inode->i_ino,
+								  inode->i_generation,
+								  g->first, g->n,
+								  g->tail_bytes,
+								  loc,
+								  g->unwritten),
+					 tess_fs_map_range_tail(s->fs,
+								inode->i_ino,
+								inode->i_generation,
+								g->first, g->n,
+								g->tail_bytes,
+								loc,
+								g->unwritten));
+		else
+			err = TESS_RUN_C(s, op, nofs,
+					 tess_fs_map_range_c(s->fs, op,
+							     inode->i_ino,
+							     inode->i_generation,
+							     g->first, g->n,
+							     loc,
+							     g->unwritten),
+					 tess_fs_map_range(s->fs, inode->i_ino,
+							   inode->i_generation,
+							   g->first, g->n, loc,
+							   g->unwritten));
 		if (!err)
 			g->ep = tess_wr_begin(s);
 		tess_meta_end_concurrent(s, nofs);
 		tess_op_free(op);
 	}
 mapped:
+	if (g->tail_held && (err || !g->unwritten[g->n - 1])) {
+		tess_unw_tail_end(inode);
+		g->tail_held = false;
+	}
 	if (err == -ESTALE) {
 		int j;
 
@@ -1711,15 +1795,33 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 	struct tess_sb *s = TESS_SB(inode->i_sb);
 	u64 bs = s->block_size, pos = n ? folio_pos(f[0]) : 0, len = 0;
 	struct tess_wb_work *ww;
-	u32 batch = TESS_WB_END;
+	u32 batch = TESS_WB_END, tail_need = 0;
 	int i;
 
 	for (i = 0; i < n; i++)
 		len += folio_size(f[i]);
-	if (n)
-		batch = pos % bs || len != bs ? TESS_WB_PART :
-			*gp && (*gp)->first + (*gp)->n == pos / bs ?
-			TESS_WB_FOLLOWS : TESS_WB_BLOCK;
+	if (n) {
+		if (pos % bs == 0 && len == bs) {
+			batch = *gp && !(*gp)->tail_bytes &&
+				(*gp)->first + (*gp)->n == pos / bs ?
+				TESS_WB_FOLLOWS : TESS_WB_BLOCK;
+		} else {
+			loff_t size = i_size_read(inode);
+			u32 nb = tess_block_need_bytes(bs, pos / bs,
+						       max_t(u64, size, pos + 1));
+
+			if (*gp && !(*gp)->tail_bytes &&
+			    !READ_ONCE(TESS_I(inode)->fmeta) &&
+			    (*gp)->first + (*gp)->n == pos / bs &&
+			    pos % bs == 0 && pos + len >= size &&
+			    nb > 0 && nb < bs) {
+				batch = TESS_WB_TAIL;
+				tail_need = nb;
+			} else {
+				batch = TESS_WB_PART;
+			}
+		}
+	}
 	for (;;) {
 		struct tess_wb_group *g = *gp;
 		struct tess_wb_next next =
@@ -1742,6 +1844,7 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 						TESS_WB_OUT);
 			continue;
 		case TESS_WB_WAIT_MARKS:
+			tess_ioend_kick(s, true);
 			tess_wait_event(TESS_WORK_MARK, s->ioend_wq,
 					atomic_read(&s->ioend_blocks) <
 						TESS_WB_MARKS);
@@ -1750,6 +1853,23 @@ static void wb_batch(struct inode *inode, struct tess_wb *wb,
 			wb_submit(inode, wb, f, n, buf, next.count);
 			return;
 		case TESS_WB_JOIN:
+			if (batch == TESS_WB_TAIL) {
+				if (!g || !tess_unw_tail_try_begin(inode, pos / bs)) {
+					batch = TESS_WB_PART;
+					continue;
+				}
+				ww = wb_work(inode, wb, f, n);
+				if (!ww) {
+					tess_unw_tail_end(inode);
+					batch = TESS_WB_PART;
+					continue;
+				}
+				g->tail_bytes = tail_need;
+				g->tail_held = true;
+				tess_wb_get(wb);
+				g->works[g->n++] = ww;
+				return;
+			}
 			ww = wb_work(inode, wb, f, n);
 			if (ww && !g) {
 				g = kzalloc(sizeof(*g),
@@ -1834,7 +1954,11 @@ static int tess_writepages(struct address_space *mapping,
 			wb_batch(inode, wb, &g, f, n, buf);
 		wb_batch(inode, wb, &g, NULL, 0, buf);
 		if (wbc->sync_mode == WB_SYNC_ALL) {
+			atomic_inc(&s->ioend_sync_waiters);
+			tess_ioend_kick(s, true);
 			wb_wait(wb, 0);
+			tess_ioend_kick(s, true);
+			atomic_dec(&s->ioend_sync_waiters);
 			if (READ_ONCE(wb->err))
 				err = wb->err;
 		}
@@ -2399,6 +2523,7 @@ static ssize_t tess_dio_async(struct kiocb *iocb, struct iov_iter *it,
 	}
 	if ((count & (TESS_DIO_ALIGN - 1)) || count > TESS_DIO_ASYNC_MAX)
 		return 0;
+	tess_ioend_kick(s, true);
 	err = filemap_write_and_wait_range(mapping, pos, pos + count - 1);
 	if (err) {
 		*done = true;
@@ -2780,6 +2905,7 @@ static ssize_t tess_dio(struct kiocb *iocb, struct iov_iter *it, bool write)
 		count = min_t(u64, count, size - pos);
 	}
 	end = pos + count;
+	tess_ioend_kick(s, true);
 	err = filemap_write_and_wait_range(mapping, pos, end - 1);
 	if (err)
 		return err;
@@ -3849,6 +3975,7 @@ static ssize_t tess_write_space(struct inode *inode, loff_t pos, size_t len,
 	 * causing writeback / `syncfs` to hit ENOSPC later.
 	 */
 	if (atomic64_read(&ti->unres_blocks) > 0) {
+		tess_ioend_kick(s, true);
 		err = filemap_write_and_wait(inode->i_mapping);
 		if (err)
 			return err;
@@ -4538,8 +4665,11 @@ int tess_fsync(struct file *file, loff_t start, loff_t end,
 	if (err)
 		return err;
 	pieces = !xa_empty(&ti->pieces);
+	atomic_inc(&s->ioend_sync_waiters);
+	tess_ioend_kick(s, true);
 	err = pieces ? tess_write_and_wait_but(file, start, end) :
 		       file_write_and_wait_range(file, start, end);
+	atomic_dec(&s->ioend_sync_waiters);
 	if (err)
 		return err;
 	fseq = atomic64_read(&ti->fdata_seq);
@@ -4660,6 +4790,7 @@ static int tess_shift_range(struct inode *inode, int mode, loff_t off,
 	if (!collapse && (len > inode->i_sb->s_maxbytes ||
 			  size > inode->i_sb->s_maxbytes - len))
 		return -EFBIG;
+	tess_ioend_kick(s, true);
 	err = filemap_write_and_wait_range(inode->i_mapping, off, LLONG_MAX);
 	if (err)
 		return err;

@@ -2966,25 +2966,58 @@ impl<L: LockBackend> Fs<L> {
         n: u32,
         intents: bool,
     ) -> Result<(Vec<(Loc, Alts, bool)>, Vec<u64>), FsError> {
+        let (v, over) =
+            self.map_range_tail_copies_concurrent_gen(op, ino, expected_gen, first, n, 0, intents)?;
+        Ok((v.into_iter().map(|(l, a, _, u)| (l, a, u)).collect(), over))
+    }
+
+    /// Concurrent range map of `first..first + n` whole blocks, with an
+    /// optional trailing tail subblock (`tail_bytes > 0` for the final block
+    /// `first + n - 1`, §11.4). Returns `((loc, alts, bytes, unwritten),
+    /// intent_logicals)`.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn map_range_tail_copies_concurrent_gen(
+        &self,
+        op: &mut OpCtx,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+        tail_bytes: u32,
+        intents: bool,
+    ) -> Result<(Vec<(Loc, Alts, u32, bool)>, Vec<u64>), FsError> {
         self.ready()?;
         let bulk = n >= BULK_MAP_BLOCKS;
+        let last = first.saturating_add(u64::from(n.saturating_sub(1)));
         let out = self.run_concurrent(op, false, bulk, |c| {
             let d = c.inode_gen(ino, expected_gen)?;
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
+            let bs = c.geo.data_block_size() as u32;
+            let sub = c.geo.sub_size() as u32;
             let mut out = Vec::new();
             for b in first..first.saturating_add(u64::from(n)) {
-                let m = c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?;
+                let m = if tail_bytes > 0 && b == last {
+                    c.bmap_bytes(ino, b, Create::Whole, tail_bytes)?
+                        .ok_or(FsError::Io)?
+                } else {
+                    c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?
+                };
                 let (l, a) = c.locs(&m.ptr)?;
-                out.push((l, a, m.unwritten));
+                let bytes = if tail_bytes > 0 && b == last {
+                    u32::from(m.ptr.nsub) * sub
+                } else {
+                    bs
+                };
+                out.push((l, a, bytes, m.unwritten));
             }
             Ok(out)
         })?;
         let over: Vec<u64> = if intents {
             out.iter()
                 .zip(first..)
-                .filter(|((_, a, unwritten), _)| !a.is_none() && !*unwritten)
+                .filter(|((_, a, _, unwritten), _)| !a.is_none() && !*unwritten)
                 .map(|(_, b)| b)
                 .collect()
         } else {
@@ -3121,13 +3154,14 @@ impl<L: LockBackend> Fs<L> {
         let store = self.has_data_csum();
         self.run_concurrent(op, false, false, |c| {
             c.inode_gen(ino, expected_gen)?;
+            let d_sub = c.geo.data_block_sys_subs();
             for (i, &csum) in csums.iter().enumerate() {
                 let b = first.saturating_add(i as u64);
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && m.unwritten
                 {
                     c.bmap(ino, b, Create::Meta)?;
-                    if store {
+                    if store && m.ptr.nsub == d_sub {
                         c.remap(ino, b, |p| {
                             let mut n = *p;
                             n.set_data_csum(csum);
@@ -7160,6 +7194,20 @@ impl<L: LockBackend> Fs<L> {
         self.note_intents(ino, blocks.iter().copied())
     }
 
+    /// Exclusive range map of `first..first + n` whole blocks with an optional
+    /// trailing tail subblock (`tail_bytes > 0` for `first + n - 1`, §11.4).
+    #[allow(clippy::type_complexity)]
+    pub fn map_range_tail_copies_gen(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+        tail_bytes: u32,
+    ) -> Result<Vec<(Loc, Alts, u32, bool)>, FsError> {
+        self.map_range_tail_as(ino, expected_gen, first, n, tail_bytes, true)
+    }
+
     fn map_whole_range_as(
         &mut self,
         ino: u64,
@@ -7168,11 +7216,29 @@ impl<L: LockBackend> Fs<L> {
         n: u32,
         intents: bool,
     ) -> Result<Vec<(Loc, Alts, bool)>, FsError> {
+        Ok(self
+            .map_range_tail_as(ino, expected_gen, first, n, 0, intents)?
+            .into_iter()
+            .map(|(l, a, _, u)| (l, a, u))
+            .collect())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn map_range_tail_as(
+        &mut self,
+        ino: u64,
+        expected_gen: u32,
+        first: u64,
+        n: u32,
+        tail_bytes: u32,
+        intents: bool,
+    ) -> Result<Vec<(Loc, Alts, u32, bool)>, FsError> {
         self.ready()?;
         // A full range is one of many of a large file's writeback: the
         // producer that fills the journal. A shorter one is a small file,
         // or a file's tail, and waits no sooner than anything else.
         self.bulk = n >= BULK_MAP_BLOCKS;
+        let last = first.saturating_add(u64::from(n.saturating_sub(1)));
         // Blocks with copies overwritten in place need their intent.
         let mut over = Vec::new();
         let out = self.run(|c| {
@@ -7180,14 +7246,26 @@ impl<L: LockBackend> Fs<L> {
             if d.mode & mode::S_IFMT != mode::S_IFREG {
                 return Err(FsError::Inval);
             }
+            let bs = c.geo.data_block_size() as u32;
+            let sub = c.geo.sub_size() as u32;
             let mut out = Vec::new();
             for b in first..first.saturating_add(u64::from(n)) {
-                let m = c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?;
+                let m = if tail_bytes > 0 && b == last {
+                    c.bmap_bytes(ino, b, Create::Whole, tail_bytes)?
+                        .ok_or(FsError::Io)?
+                } else {
+                    c.bmap(ino, b, Create::Whole)?.ok_or(FsError::Io)?
+                };
                 let (l, a) = c.locs(&m.ptr)?;
                 if intents && !m.unwritten && has_copies(&m) {
                     over.push(b);
                 }
-                out.push((l, a, m.unwritten));
+                let bytes = if tail_bytes > 0 && b == last {
+                    u32::from(m.ptr.nsub) * sub
+                } else {
+                    bs
+                };
+                out.push((l, a, bytes, m.unwritten));
             }
             // The writer's intents tell of the copies it writes. Those it
             // is not told of are stale by this node's word alone: that is
@@ -7319,13 +7397,14 @@ impl<L: LockBackend> Fs<L> {
         let store = self.has_data_csum();
         self.run(|c| {
             c.inode_gen(ino, expected_gen)?;
+            let d_sub = c.geo.data_block_sys_subs();
             for (i, &csum) in csums.iter().enumerate() {
                 let b = first.saturating_add(i as u64);
                 if let Some(m) = c.bmap(ino, b, Create::No)?
                     && m.unwritten
                 {
                     c.bmap(ino, b, Create::Meta)?;
-                    if store {
+                    if store && m.ptr.nsub == d_sub {
                         c.remap(ino, b, |p| {
                             let mut n = *p;
                             n.set_data_csum(csum);
@@ -8860,9 +8939,16 @@ impl<L: LockBackend> Fs<L> {
     }
 
     /// Whether background `alloc_work` should run immediately to report a
-    /// batch of local changes (§10.7).
+    /// batch of local changes or pre-top-up the dirty-data budget (§10.6, §10.7).
     pub fn alloc_urgent(&self) -> bool {
-        self.alloc.with_mgr(|m| m.urgent())
+        let low = self.alloc.free_estimate() < 4096;
+        self.alloc.with_mgr(|m| m.urgent(low))
+    }
+
+    /// Whether the next `AllocReport` requires a full disk map recount under
+    /// exclusive `meta_rwsem` (false during steady-state reporting, §10.7).
+    pub fn alloc_needs_recount(&self) -> bool {
+        self.alloc.with_mgr(|m| m.recount)
     }
 
     /// Whether this node has unreported segment or inode changes for `key`
@@ -8949,22 +9035,46 @@ impl<L: LockBackend> Fs<L> {
         self.alloc.with_mgr_mut(|m| {
             let next = m.dirty_used.saturating_add(phys);
             let within_local = local_cap.is_none_or(|c| next <= c);
-            if next <= m.dirty_grant && within_local {
-                m.dirty_used = next;
-                m.dirty_want = m.dirty_want.max(next);
-                true
-            } else {
-                let chunk = phys.max(super::alloc::DIRTY_BUDGET_CHUNK);
-                let target = m.dirty_used.saturating_add(chunk);
-                let mut want = if max_phys > 0 {
+            let step = m.dirty_grant.clamp(
+                super::alloc::DIRTY_BUDGET_CHUNK,
+                super::alloc::DIRTY_BUDGET_MAX_STEP,
+            );
+            let clamp_want = |target: u64| {
+                let mut w = if max_phys > 0 {
                     target.min(max_phys)
                 } else {
                     target
                 };
                 if let Some(c) = local_cap {
-                    want = want.min(c);
+                    w = w.min(c);
                 }
-                m.dirty_want = want;
+                w
+            };
+            if next <= m.dirty_grant && within_local {
+                m.dirty_used = next;
+                let keep = next
+                    .saturating_mul(2)
+                    .saturating_add(super::alloc::DIRTY_BUDGET_CHUNK);
+                m.dirty_want = m.dirty_want.max(m.dirty_grant.min(keep)).max(next);
+                // Once usage reaches 75% of the current grant, arm an
+                // asynchronous background top-up before `write()` hits 100%
+                // and stalls, bounded to half of tightest-pool headroom so a
+                // single node never pre-hoards a nearly-full pool away from
+                // peers (§10.6).
+                if m.dirty_grant > 0 && next.saturating_mul(4) >= m.dirty_grant.saturating_mul(3) {
+                    let pre_cap = local_cap.map_or(u64::MAX, |c| c / 2);
+                    let target = clamp_want(m.dirty_grant.saturating_add(step)).min(pre_cap);
+                    if target > m.dirty_grant {
+                        m.dirty_want = m.dirty_want.max(target);
+                        m.dirty_topup_armed = true;
+                    }
+                }
+                true
+            } else {
+                let chunk = phys.max(step);
+                let target = m.dirty_used.saturating_add(chunk);
+                m.dirty_want = clamp_want(target);
+                m.dirty_topup_armed = false;
                 false
             }
         })
@@ -8985,7 +9095,8 @@ impl<L: LockBackend> Fs<L> {
             m.dirty_used = m.dirty_used.saturating_sub(phys);
             if m.dirty_used == 0 {
                 m.dirty_want = 0;
-            } else if m.dirty_want > m.dirty_grant {
+                m.dirty_topup_armed = false;
+            } else if m.dirty_want > m.dirty_grant && !m.dirty_topup_armed {
                 m.dirty_want = m.dirty_used;
             }
         });

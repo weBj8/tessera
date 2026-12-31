@@ -11432,3 +11432,150 @@ fn rolled_back_tx_does_not_leak_stale_rec_warning() {
     assert_eq!(cache.take_stale_rec(), Some(42));
     assert_eq!(cache.take_stale_rec(), None);
 }
+
+#[test]
+fn dirty_budget_adaptive_pre_topup_retains_headroom_and_releases_when_idle() {
+    use tess_core::allocmgr::AllocMgr;
+
+    let mut d = Disks::new(&[512 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    let mut mgr = AllocMgr::new();
+
+    // Seed the allocation manager.
+    let (id0, rep0) = drive(&mut fs, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum0, _) = mgr.report_with_budget(1, &rep0, 0, |_| false, 1);
+    fs.alloc_summary_full(id0, Some((sum0, Vec::new(), 0, 0)));
+    let (id1, rep1) = drive(&mut fs, &mut d, |x| x.alloc_report()).unwrap();
+    let (sum1, _) = mgr.report_with_budget(1, &rep1, 0, |_| false, 2);
+    assert!(sum1.complete);
+    fs.alloc_summary_full(id1, Some((sum1, Vec::new(), 0, 0)));
+    assert!(!fs.alloc_needs_recount());
+
+    // First take misses (grant == 0) and requests at least DIRTY_BUDGET_CHUNK (1024).
+    assert!(!fs.dirty_budget_take(16, 100_000));
+    let w1 = fs.dirty_budget_want();
+    assert!(w1 >= 1024, "initial chunk should be >= 1024, got {w1}");
+    let (id2, rep2) = fs.alloc_report_quick().unwrap();
+    let (sum2, g2) = mgr.report_with_budget(1, &rep2, w1, |_| false, 3);
+    assert_eq!(g2, w1);
+    fs.alloc_summary_full(id2, Some((sum2, Vec::new(), g2, 0)));
+
+    // Taking < 75% succeeds without arming urgent pre-top-up.
+    assert!(fs.dirty_budget_take(g2 / 2, 100_000));
+    assert!(!fs.alloc_urgent());
+
+    // A periodic summary while active retains granted headroom instead of
+    // shrinking dirty_want back down to dirty_used.
+    let (id3, rep3) = fs.alloc_report_quick().unwrap();
+    let (sum3, g3) = mgr.report_with_budget(1, &rep3, fs.dirty_budget_want(), |_| false, 4);
+    assert_eq!(
+        g3, g2,
+        "active headroom must be preserved across periodic reports"
+    );
+    fs.alloc_summary_full(id3, Some((sum3, Vec::new(), g3, 0)));
+
+    // Crossing 75% succeeds AND arms async pre-top-up (alloc_urgent() == true)
+    // with an adaptively doubled target.
+    assert!(fs.dirty_budget_take(g2 / 4, 100_000));
+    assert!(fs.alloc_urgent(), "crossing 75% must arm async pre-top-up");
+    let w_topup = fs.dirty_budget_want();
+    assert!(
+        w_topup > g2,
+        "pre-top-up want ({w_topup}) must exceed current grant ({g2})"
+    );
+    let (id4, rep4) = fs.alloc_report_quick().unwrap();
+    let (sum4, g4) = mgr.report_with_budget(1, &rep4, w_topup, |_| false, 5);
+    assert_eq!(g4, w_topup);
+    fs.alloc_summary_full(id4, Some((sum4, Vec::new(), g4, 0)));
+    assert!(
+        !fs.alloc_urgent(),
+        "top-up flag clears after summary arrives"
+    );
+
+    // Releasing all dirty blocks resets dirty_want to 0 so idle grant returns.
+    let used = fs.dirty_budget_state().0;
+    fs.dirty_budget_release(used);
+    assert_eq!(fs.dirty_budget_want(), 0);
+    let (id5, rep5) = fs.alloc_report_quick().unwrap();
+    let (sum5, g5) = mgr.report_with_budget(1, &rep5, fs.dirty_budget_want(), |_| false, 6);
+    assert_eq!(g5, 0);
+    fs.alloc_summary_full(id5, Some((sum5, Vec::new(), g5, 0)));
+    assert_eq!(fs.dirty_budget_state(), (0, 0));
+}
+
+#[test]
+fn map_range_tail_maps_whole_blocks_and_subblock_tail_in_one_tx() {
+    use tess_core::fs::OpCtx;
+
+    let mut d = Disks::new(&[128 * MB]);
+    let id = d.mkfs(1);
+    let mut fs = d.mount(id, 0);
+    fs.set_subblocks_allowed(true);
+    drive(&mut fs, &mut d, |x| x.enable_subblocks()).unwrap();
+    let f = create(&mut fs, &mut d, ROOT, "sample.wav", mode::S_IFREG | 0o644).unwrap();
+    let bs = fs.block_size();
+    let tail_bytes = 42 * 1024u32;
+    let file_size = 14 * bs + u64::from(tail_bytes);
+    drive(&mut fs, &mut d, |x| {
+        x.setattr(
+            f,
+            SetAttr {
+                size: Some(file_size),
+                ..SetAttr::default()
+            },
+            now(),
+        )
+    })
+    .unwrap();
+
+    // Map 14 whole 64 KiB blocks + 1 trailing 42 KiB tail subblock in a single
+    // concurrent transaction, all UNWRITTEN.
+    let mut op = OpCtx::new();
+    let (locs, intents) = loop {
+        match fs.map_range_tail_copies_concurrent_gen(&mut op, f, 0, 0, 15, tail_bytes, true) {
+            Ok(v) => break v,
+            Err(FsError::Need) => {
+                while let Some((rd, io)) = fs.read_begin_concurrent(&mut op) {
+                    let data = match io {
+                        tess_core::fs::IoReq::Read { loc, len, .. } => d.read(loc, len as usize),
+                        other => panic!("unexpected op io: {other:?}"),
+                    };
+                    fs.read_end_concurrent(rd, Some(&data));
+                }
+            }
+            Err(e) => panic!("map_range_tail failed: {e:?}"),
+        }
+    };
+    assert!(intents.is_empty());
+    assert_eq!(locs.len(), 15);
+    for (i, (_, _, bytes, unw)) in locs.iter().enumerate() {
+        assert!(*unw, "block {i} should be UNWRITTEN");
+        if i < 14 {
+            assert_eq!(*bytes, bs as u32);
+        } else {
+            assert!(*bytes >= tail_bytes && *bytes < bs as u32);
+        }
+    }
+
+    // Write payload directly to mapped disk locations and clear UNWRITTEN in one
+    // written_range call.
+    for (i, (loc, _, bytes, _)) in locs.iter().enumerate() {
+        let mut buf = vec![(i as u8).wrapping_add(1); *bytes as usize];
+        if i == 14 {
+            buf[tail_bytes as usize..].fill(0);
+        }
+        d.put(*loc, &buf);
+    }
+    drive(&mut fs, &mut d, |x| x.written_range(f, 0, 15)).unwrap();
+
+    // Verify all 15 blocks (including the subblock tail) are now readable & written.
+    for i in 0..15u64 {
+        let (mapped, unw) = drive(&mut fs, &mut d, |x| x.map(f, i, false))
+            .unwrap()
+            .unwrap();
+        assert!(!unw, "block {i} should no longer be UNWRITTEN");
+        let got = d.read(mapped, 4096);
+        assert_eq!(got[0], (i as u8).wrapping_add(1));
+    }
+}

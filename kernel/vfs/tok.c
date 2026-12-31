@@ -1984,6 +1984,7 @@ void tess_handle_revoke(struct tess_sb *s, struct tess_revoke_req *q,
 			if (step == TESS_VISIT_WRITE && lo <= hi) {
 				bool stale;
 
+				tess_ioend_kick(s, true);
 				tess_waits(TESS_WORK_MAP);
 				ie = filemap_write_and_wait_range(
 					inode->i_mapping, lo, hi);

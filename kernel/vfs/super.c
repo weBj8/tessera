@@ -323,7 +323,7 @@ static void tess_alloc_sync_ext(struct tess_sb *s, bool recount, bool coalesce)
 		s->alloc_sum = kvmalloc(TESS_ALLOC_SUM_MAX, GFP_NOFS);
 	for (i = 0; s->alloc_rep && s->alloc_sum && i < TESS_ALLOC_ROUNDS; i++) {
 		size_t len = 0;
-		bool again;
+		bool again, use_excl = false;
 		u64 id = 0;
 		int n, err;
 
@@ -331,6 +331,12 @@ static void tess_alloc_sync_ext(struct tess_sb *s, bool recount, bool coalesce)
 		    READ_ONCE(s->withdrawn))
 			break;
 		if (recount) {
+			unsigned int rd_nofs = tess_rd_lock(s);
+
+			use_excl = tess_fs_alloc_needs_recount(s->fs) != 0;
+			tess_rd_unlock(s, rd_nofs);
+		}
+		if (use_excl) {
 			tess_lock(s);
 			n = TESS_RUN(s, tess_fs_alloc_report(s->fs,
 							     s->alloc_rep,
@@ -349,7 +355,7 @@ static void tess_alloc_sync_ext(struct tess_sb *s, bool recount, bool coalesce)
 		err = tess_alloc_report_call(s->fs_id, s->alloc_rep, n,
 					     s->alloc_sum, TESS_ALLOC_SUM_MAX,
 					     &len);
-		if (recount) {
+		if (use_excl) {
 			tess_lock(s);
 			tess_fs_alloc_summary(s->fs, id,
 					      err ? NULL : s->alloc_sum, len);
@@ -360,8 +366,8 @@ static void tess_alloc_sync_ext(struct tess_sb *s, bool recount, bool coalesce)
 
 			tess_fs_alloc_summary(s->fs, id,
 					      err ? NULL : s->alloc_sum, len);
+			again = recount && tess_fs_alloc_report_due(s->fs);
 			tess_rd_unlock(s, rd_nofs);
-			again = false;
 		}
 		if (!err)
 			atomic64_inc(&s->alloc_sync_gen);
@@ -411,6 +417,10 @@ static int tess_sync_fs(struct super_block *sb, int wait)
 
 	if (READ_ONCE(s->expelled) || READ_ONCE(s->withdrawn))
 		return -EIO;
+	/* Flush any coalesced UNWRITTEN completions before syncfs finishes. */
+	tess_ioend_kick(s, true);
+	if (wait)
+		flush_delayed_work(&s->ioend_work);
 	/* Data the VFS wrote back for syncfs is durable (§8.2). */
 	err = tess_disks_flush_files(s);
 	if (err)
@@ -545,10 +555,36 @@ void tess_buf_put(struct tess_sb *s, void *buf)
 	kvfree(buf);
 }
 
+void *tess_runbuf_get(struct tess_sb *s)
+{
+	void *b = NULL;
+
+	spin_lock(&s->runbufs_lock);
+	if (s->n_runbufs)
+		b = s->runbufs[--s->n_runbufs];
+	spin_unlock(&s->runbufs_lock);
+	return b ? b : kvmalloc(TESS_WB_RUN * s->block_size, GFP_NOFS);
+}
+
+void tess_runbuf_put(struct tess_sb *s, void *buf)
+{
+	if (!buf)
+		return;
+	spin_lock(&s->runbufs_lock);
+	if (s->n_runbufs < TESS_RUNBUF_POOL) {
+		s->runbufs[s->n_runbufs++] = buf;
+		buf = NULL;
+	}
+	spin_unlock(&s->runbufs_lock);
+	kvfree(buf);
+}
+
 void tess_bufs_free(struct tess_sb *s)
 {
 	while (s->n_bufs)
 		kvfree(s->bufs[--s->n_bufs]);
+	while (s->n_runbufs)
+		kvfree(s->runbufs[--s->n_runbufs]);
 }
 
 /*
@@ -606,11 +642,12 @@ static void tess_put_super(struct super_block *sb)
 	int err;
 
 	flush_workqueue(tm.wb_wq);
-	flush_work(&s->ioend_work);
+	tess_ioend_kick(s, true);
+	flush_delayed_work(&s->ioend_work);
 	WRITE_ONCE(s->mounted, false);
 	cancel_delayed_work_sync(&s->sync_work);
 	cancel_work_sync(&s->commit_work);
-	cancel_work_sync(&s->ioend_work);
+	cancel_delayed_work_sync(&s->ioend_work);
 	cancel_delayed_work_sync(&s->alloc_work);
 	cancel_delayed_work_sync(&s->withdraw_work);
 	/* For good: a recovery that has the mount may still queue it. */
@@ -965,6 +1002,7 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 		return err;
 	}
 	spin_lock_init(&s->bufs_lock);
+	spin_lock_init(&s->runbufs_lock);
 	INIT_DELAYED_WORK(&s->sync_work, tess_sync_work);
 	INIT_WORK(&s->commit_work, commit_worker);
 	init_waitqueue_head(&s->commit_wq);
@@ -972,8 +1010,9 @@ static int tess_fill_super(struct super_block *sb, struct fs_context *fc)
 	spin_lock_init(&s->ioend_lock);
 	INIT_LIST_HEAD(&s->ioends);
 	INIT_LIST_HEAD(&s->tail_ioends);
-	INIT_WORK(&s->ioend_work, ioend_worker);
+	INIT_DELAYED_WORK(&s->ioend_work, ioend_worker);
 	atomic_set(&s->ioend_blocks, 0);
+	atomic_set(&s->ioend_sync_waiters, 0);
 	atomic_set(&s->wb_inflight, 0);
 	init_waitqueue_head(&s->wb_wq);
 	atomic_set(&s->ra_dir_active, 0);
@@ -1322,7 +1361,7 @@ static void tess_kill_sb(struct super_block *sb)
 		WRITE_ONCE(s->mounted, false);
 		cancel_delayed_work_sync(&s->sync_work);
 		cancel_work_sync(&s->commit_work);
-		cancel_work_sync(&s->ioend_work);
+		cancel_delayed_work_sync(&s->ioend_work);
 		cancel_delayed_work_sync(&s->alloc_work);
 		cancel_delayed_work_sync(&s->withdraw_work);
 		cancel_delayed_work_sync(&s->plock_work);

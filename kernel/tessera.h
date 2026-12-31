@@ -323,6 +323,19 @@ static inline void tess_queue_in(u32 work, struct delayed_work *w,
 		trace_tessera_work(TESS_DID_QUEUE, work, tess_queue_of(work), id);
 }
 
+/* Queue `w` after `delay` jiffies without pushing an already-armed timer out,
+ * or bring it forward immediately when `delay == 0`. */
+static inline void tess_queue_delayed(u32 work, struct delayed_work *w,
+				      unsigned long delay)
+{
+	u64 id = (unsigned long)&w->work;
+	bool queued = delay ? queue_delayed_work(tess_wq(work), w, delay) :
+			      !mod_delayed_work(tess_wq(work), w, 0);
+
+	if (queued)
+		trace_tessera_work(TESS_DID_QUEUE, work, tess_queue_of(work), id);
+}
+
 /* The work function `fn`: `run`, reported as a `kind` (of `w`). */
 #define TESS_WORKER(fn, run, kind)					\
 static void fn(struct work_struct *w)					\
@@ -559,6 +572,8 @@ struct tess_mount_counters {
  */
 /* Bounce buffers a mount keeps (tess_buf_get). */
 #define TESS_BUF_POOL 16
+/* Contiguous blocks coalesced into one writeback I/O (1 MiB of 64 KiB). */
+#define TESS_WB_RUN 16
 
 #define TESS_PLOCK_TURN_BITS 6
 
@@ -726,8 +741,9 @@ struct tess_sb {
 	spinlock_t ioend_lock;
 	struct list_head ioends;
 	struct list_head tail_ioends;
-	struct work_struct ioend_work;
+	struct delayed_work ioend_work;
 	atomic_t ioend_blocks;
+	atomic_t ioend_sync_waiters;
 	wait_queue_head_t ioend_wq;
 	/* Mount-wide in-flight writeback batches across async WB_SYNC_NONE
 	 * passes (§11.4). */
@@ -803,6 +819,12 @@ struct tess_sb {
 	spinlock_t bufs_lock;
 	int n_bufs;
 	void *bufs[TESS_BUF_POOL];
+	/* Multi-block (1 MiB) remote NSD writeback run buffers kept for reuse
+	 * (tess_runbuf_get, §11.4). */
+#define TESS_RUNBUF_POOL 16
+	spinlock_t runbufs_lock;
+	int n_runbufs;
+	void *runbufs[TESS_RUNBUF_POOL];
 	/* In-flight directory metadata / small-file prefetch items on ra_wq. */
 	atomic_t ra_dir_active;
 	unsigned long pool_sync_at;
@@ -1818,6 +1840,7 @@ static inline void tess_data_committed(struct tess_sb *s)
 int tess_fs_register(void);
 void tess_fs_unregister(void);
 void tess_ioend_work(struct work_struct *w);
+void tess_ioend_kick(struct tess_sb *s, bool immediate);
 void tess_alloc_sync(struct tess_sb *s, bool recount);
 void tess_alloc_sync_coalesced(struct tess_sb *s);
 int tess_alloc_sync_locked(struct tess_sb *s);
@@ -1933,6 +1956,8 @@ int tess_refresh(struct inode *inode);
 int tess_refresh_sized(struct inode *inode);
 void *tess_buf_get(struct tess_sb *s);
 void tess_buf_put(struct tess_sb *s, void *buf);
+void *tess_runbuf_get(struct tess_sb *s);
+void tess_runbuf_put(struct tess_sb *s, void *buf);
 void tess_bufs_free(struct tess_sb *s);
 
 #endif /* TESSERA_H */

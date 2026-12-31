@@ -1128,6 +1128,11 @@
 #define TESS_WB_END 3
 
 /**
+ * A trailing tail-whole subblock immediately following the open group (§11.4).
+ */
+#define TESS_WB_TAIL 4
+
+/**
  * Hand out the open group, then ask again.
  */
 #define TESS_WB_SUBMIT 0
@@ -3241,6 +3246,22 @@ int32_t tess_fs_map_range(struct tess_fs *f,
                           bool *unwritten);
 
 /**
+ * Map `first..first + n` whole blocks with an optional trailing tail subblock
+ * (`tail_bytes > 0` for `first + n - 1`, §11.4), exclusive fallback.
+ *
+ * # Safety
+ * `f` must be live; `loc` and `unwritten` must hold `n` entries.
+ */
+int32_t tess_fs_map_range_tail(struct tess_fs *f,
+                               uint64_t ino,
+                               uint32_t expected_gen,
+                               uint64_t first,
+                               uint32_t n,
+                               uint32_t tail_bytes,
+                               struct tess_loc *loc,
+                               bool *unwritten);
+
+/**
  * `tess_fs_map_range` for another node's writeback (§9.9): the file's
  * metanode maps the blocks an `FMAP` asks for without journaling their
  * write intents, which the writer journals itself
@@ -4152,13 +4173,24 @@ void tess_fs_dirty_release(const struct tess_fs *f, uint64_t logical_blocks);
 uint64_t tess_fs_dirty_used(const struct tess_fs *f);
 
 /**
- * Whether another allocation report should be sent at once (a seed the
- * manager waits for, or more changes than one report carries).
+ * Whether the next `AllocReport` requires a full disk map recount under
+ * exclusive `meta_rwsem` (false during steady-state reporting, §10.7).
+ * Safe under shared `meta_rwsem` read lock.
  *
  * # Safety
- * `f` must be live.
+ * `f` must be live with `meta_rwsem` held for read or write.
  */
-uint8_t tess_fs_alloc_report_due(struct tess_fs *f);
+uint8_t tess_fs_alloc_needs_recount(const struct tess_fs *f);
+
+/**
+ * Whether another allocation report should be sent at once (a seed the
+ * manager waits for, or more changes than one report carries).
+ * Safe under shared `meta_rwsem` read lock.
+ *
+ * # Safety
+ * `f` must be live with `meta_rwsem` held for read or write.
+ */
+uint8_t tess_fs_alloc_report_due(const struct tess_fs *f);
 
 /**
  * Whether background `alloc_work` should wake early to publish a batch of
@@ -6397,6 +6429,22 @@ int32_t tess_fs_map_range_c(const struct tess_fs *f,
                             bool *unwritten);
 
 /**
+ * Concurrent `&Fs` `map_range_tail` (§11.2, §11.4).
+ *
+ * # Safety
+ * `f` live under shared read lock; `op` live; `loc` and `unwritten` writable for `n`.
+ */
+int32_t tess_fs_map_range_tail_c(const struct tess_fs *f,
+                                 struct tess_op *op,
+                                 uint64_t ino,
+                                 uint32_t expected_gen,
+                                 uint64_t first,
+                                 uint32_t n,
+                                 uint32_t tail_bytes,
+                                 struct tess_loc *loc,
+                                 bool *unwritten);
+
+/**
  * Concurrent `&Fs` `written` (§11.2).
  *
  * # Safety
@@ -7525,5 +7573,13 @@ struct tess_wb_next tess_wb_step(uint32_t batch,
                                  uint32_t pending,
                                  uint32_t out,
                                  uint32_t marks);
+
+/**
+ * Coalescing delay in milliseconds before running `ioend_work` to flush
+ * `UNWRITTEN` writes and clear `UNWRITTEN` flags (§11.4). Returns `0` when
+ * `sync_waiters != 0` or `pending_blocks` reaches the immediate flush
+ * threshold.
+ */
+uint32_t tess_wb_ioend_delay_ms(uint32_t pending_blocks, uint8_t sync_waiters);
 
 #endif  /* TESS_KABI_H */

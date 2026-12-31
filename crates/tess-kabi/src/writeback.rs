@@ -1,6 +1,6 @@
 //! `tess_core::writeback` for the C glue (§11.4). No lock is needed.
 
-use tess_core::writeback::{Batch, LIMITS, Next, next};
+use tess_core::writeback::{Batch, LIMITS, Next, ioend_delay_ms, next};
 
 /// Blocks not written yet at which a pass waits, its own and the mount's.
 pub const TESS_WB_OUT: i32 = 512;
@@ -18,6 +18,8 @@ pub const TESS_WB_BLOCK: u32 = 1;
 pub const TESS_WB_PART: u32 = 2;
 /// The pass is at its end.
 pub const TESS_WB_END: u32 = 3;
+/// A trailing tail-whole subblock immediately following the open group (§11.4).
+pub const TESS_WB_TAIL: u32 = 4;
 
 /// Hand out the open group, then ask again.
 pub const TESS_WB_SUBMIT: u32 = 0;
@@ -59,6 +61,7 @@ pub extern "C" fn tess_wb_step(
         TESS_WB_FOLLOWS => Batch::Follows,
         TESS_WB_BLOCK => Batch::Block,
         TESS_WB_PART => Batch::Part,
+        TESS_WB_TAIL => Batch::Tail,
         _ => Batch::End,
     };
     let (n, count) = next(&LIMITS, batch, open, pending, out, marks);
@@ -72,4 +75,13 @@ pub extern "C" fn tess_wb_step(
         Next::Done => TESS_WB_DONE,
     };
     tess_wb_next { act, count }
+}
+
+/// Coalescing delay in milliseconds before running `ioend_work` to flush
+/// `UNWRITTEN` writes and clear `UNWRITTEN` flags (§11.4). Returns `0` when
+/// `sync_waiters != 0` or `pending_blocks` reaches the immediate flush
+/// threshold.
+#[unsafe(no_mangle)]
+pub extern "C" fn tess_wb_ioend_delay_ms(pending_blocks: u32, sync_waiters: u8) -> u32 {
+    ioend_delay_ms(pending_blocks, sync_waiters != 0)
 }

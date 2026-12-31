@@ -29,7 +29,11 @@ pub const RESERVE_BLOCKS: u64 = 64;
 
 /// Default unreserved dirty-data budget chunk (physical blocks) requested per
 /// top-up from the allocation manager (§10.6, §10.7).
-pub const DIRTY_BUDGET_CHUNK: u64 = 256;
+pub const DIRTY_BUDGET_CHUNK: u64 = 1024;
+
+/// Maximum adaptive step (physical blocks) added per dirty-data budget top-up
+/// (§10.6, §10.7): 1 GiB of 64 KiB blocks.
+pub const DIRTY_BUDGET_MAX_STEP: u64 = 16_384;
 
 /// A contiguous run of wholly free 64 KiB blocks on one disk ready to be
 /// discarded (`NsdDiscard`, §18.2).
@@ -273,9 +277,13 @@ pub struct MgrState {
     /// the allocation manager (§10.6, §10.7).
     pub dirty_grant: u64,
     /// Target dirty-data budget (physical blocks) to request in the next
-    /// `AllocReport` (clamped after a short grant; trimmed to `dirty_used`
-    /// once satisfied so idle budget returns to the cluster).
+    /// `AllocReport` (clamped after a short grant; trimmed smoothly as active
+    /// dirty blocks drop and reset to 0 once idle).
     pub dirty_want: u64,
+    /// Set when active dirty usage crosses the 75% pre-top-up watermark so
+    /// background `alloc_work` expands the grant asynchronously before
+    /// `write()` stalls; cleared once an `AllocSummary` arrives (§10.6).
+    pub dirty_topup_armed: bool,
 }
 
 impl MgrState {
@@ -417,10 +425,20 @@ impl MgrState {
             return;
         };
         self.dirty_grant = dirty_grant;
-        // Always keep `dirty_want` at least `dirty_used` so surviving nodes
+        self.dirty_topup_armed = false;
+        // Keep `dirty_want` at least `dirty_used` so surviving nodes
         // re-report their active dirty blocks across an allocation-manager
-        // failover while returning idle excess shares naturally (§10.6, §10.7).
-        self.dirty_want = self.dirty_used;
+        // failover, while retaining bounded active headroom across periodic
+        // reports and returning idle budget once `dirty_used == 0` (§10.6).
+        if self.dirty_used == 0 {
+            self.dirty_want = 0;
+        } else {
+            let keep = self
+                .dirty_used
+                .saturating_mul(2)
+                .saturating_add(DIRTY_BUDGET_CHUNK);
+            self.dirty_want = self.dirty_grant.min(keep).max(self.dirty_used);
+        }
         let mut v = MgrView {
             others_dirty,
             ..MgrView::default()
@@ -468,11 +486,17 @@ impl MgrState {
     }
 
     /// Whether background `alloc_work` should wake early to publish a batch
-    /// of local allocations or frees (§10.7).
-    pub fn urgent(&self) -> bool {
-        self.segs.len() > 64
+    /// of local allocations or frees, or to pre-top-up an active dirty-data
+    /// budget (§10.6, §10.7).
+    pub fn urgent(&self, low_space: bool) -> bool {
+        let delta_thresh = if low_space { 32 } else { 1024 };
+        self.dirty_topup_armed
+            || self.segs.len() > 64
             || self.inos.len() > 16
-            || self.disk_deltas.values().any(|d| d.unsigned_abs() >= 32)
+            || self
+                .disk_deltas
+                .values()
+                .any(|d| d.unsigned_abs() >= delta_thresh)
     }
 
     /// Whether `self` holds unreported changes for `key` (`AllocRegion` or
