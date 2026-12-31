@@ -23,25 +23,29 @@ is no metadata server. Blocks are replicated over failure groups.
 
 ## Status
 
-Version 1.9 (`v1.9.4`, crate version `1.9.4`, feature level 17): a working
+Version 1.9 (`v1.9.5`, crate version `1.9.5`, feature level 17): a working
 subset of IBM Storage Scale for Linux hosts and clusters, at or above CephFS on
-the benchmarks. Builds on `1.9.3` with the bugs caught and fixed by the full
-`xfstests` generic-quick suite (HAWC `tess_wc_take()` extent-cache invalidation
-for `O_DIRECT` coherence, full-disk mount dirty-inode flush and dirty-budget
-release before preallocation, `grow`/inline `ctime` preservation across
-remounts, transactional `TxExtra::stale_recs` reporting, scaled `INODE_FILE`
-preallocation, `statfs.avail_blocks` metadata-reserve accounting, `O_DIRECT`
-`ENOSPC` flush/reap retry, and `xfstests` mountpoint-unmount / `auto_remount`
-harness handling). `1.9.4` passed all workspace unit tests (573), `anchors.py
-check`, `check_header`, `check_frames`, the `tessera.ko` module build, the full
-`xfstests` `generic -g quick` suite (all 33 batches across 3 VMs: 253 executed
-/ 253 passed / 397 skipped / 0 failures, clean `dmesg`), and carries forward
-the `1.9.3` `pjdfstest` POSIX suite (238 files, 8,798 assertions, clean `fsck`),
-three-node VM suite (`cluster`, `stress`, `failover`, `copies`, `upgrade`,
-`CHAOS_ROUNDS=2 chaos`, 2,285,889 traced works with zero `check-trace`
-violations), and full `1.9.2` formal verification (13 Quint protocol models, 33
-rule checks, 20 MBT replays). Long multi-run `chaos`, `bench`, and
-lockdep/KASAN/KCSAN runs (last run up to 1.8.5) were not run for this release:
+the benchmarks. Builds on `1.9.4` with buffered writeback and allocation-sync
+optimizations (adaptive dirty-data budget scaling up to 1 GiB/step with 75%
+asynchronous background pre-top-up and active-headroom retention, shared
+`meta_rwsem` steady-state `AllocReport`s taking exclusive locks only on actual
+recounts, coalesced `UNWRITTEN` `ioend` flushes up to 15 ms / 32 MiB with zero
+delay on synchronous paths, trailing tail-subblock merging into `wb_group`
+transactions, and a lazy per-mount 1 MiB remote NSD writeback bounce-buffer
+pool). `1.9.5` passed all workspace unit tests (576), `anchors.py check`,
+`check_header`, `check_frames`, the `tessera.ko` module build, 3-node VM
+`single`/`cluster`/`stress` (`fsx`+`fsstress`), targeted dirty-budget /
+`ENOSPC` / tail-unwritten / `mmap` / collapse `xfstests` (`generic/003, 015,
+103, 211, 263, 427`), and alternating 3-round split-NSD streaming A/B checks
+with clean `dmesg`, and carries forward the `1.9.4` full `xfstests` `generic
+-g quick` suite (all 33 batches across 3 VMs: 253 executed / 253 passed / 397
+skipped / 0 failures), `1.9.3` `pjdfstest` POSIX suite (238 files, 8,798
+assertions, clean `fsck`), `1.9.3` three-node VM suite (`failover`, `copies`,
+`upgrade`, `CHAOS_ROUNDS=2 chaos`, 2,285,889 traced works with zero
+`check-trace` violations), and full `1.9.2` formal verification (13 Quint
+protocol models, 33 rule checks, 20 MBT replays). Long multi-run `chaos`,
+`bench`, and lockdep/KASAN/KCSAN runs (last run up to 1.8.5) were not run for
+this release:
 
 - one POSIX file system mounted on every node at once, coherent across
   nodes: data, sizes and monotonic `ctime`, namespace operations (rename, hard
